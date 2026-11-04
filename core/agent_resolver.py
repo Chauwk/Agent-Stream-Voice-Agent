@@ -103,6 +103,24 @@ async def resolve_agent_config(destination_id: str) -> dict | None:
         
     return None
 
+async def get_enterprise_doc(enterprise_id: str) -> dict | None:
+    """Fetch an enterprise document by id from the `enterprises` collection.
+
+    ObjectId-aware: accepts either a 24-hex ObjectId string or a raw id and
+    matches on `_id`. Returns the raw Mongo document (including fields such as
+    `healthcareAccess`, `hospitalId`, `email`, `userName`) or None on miss/error.
+    """
+    if not mongo_db.client or not enterprise_id:
+        return None
+    try:
+        db = mongo_db.client.get_default_database()
+        ent_id = ObjectId(enterprise_id) if ObjectId.is_valid(enterprise_id) else enterprise_id
+        return await db['enterprises'].find_one({"_id": ent_id})
+    except Exception as e:
+        logger.error(f"Failed to fetch enterprise doc for ID {enterprise_id}: {e}")
+    return None
+
+
 async def get_company_name(company_id: str) -> str | None:
     """Helper to query MongoDB database for company name by ID"""
     if not mongo_db.client:

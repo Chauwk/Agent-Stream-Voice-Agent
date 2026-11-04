@@ -112,6 +112,18 @@ class Config:
     # value. Blank = no check (previous behaviour).
     WHATSAPP_LOGS_ADMIN_KEY = os.getenv('WHATSAPP_LOGS_ADMIN_KEY', '')
 
+    # ===== DOCTOR APPOINTMENTS API (hospital voice-agent booking) =====
+    # Enterprises with enterprise.healthcareAccess == true can book doctor
+    # appointments over the phone. DOCTOR_APPT_API_URL is the BASE host of the
+    # Chauwk backend (e.g. https://ai.chauwk.com); the code appends
+    # /api/doctor-appointments/agent/<doctors|available-slots|book|cancel>.
+    # Auth is the x-agent-secret header, whose value must match the backend's
+    # AGENT_WEBHOOK_SECRET. Leave DOCTOR_APPT_API_URL blank to run the
+    # appointment tools in MOCK mode (canned doctors/slots, no real booking) so
+    # the flow is testable without the live service.
+    DOCTOR_APPT_API_URL = os.getenv('DOCTOR_APPT_API_URL', '')
+    DOCTOR_APPT_AGENT_SECRET = os.getenv('DOCTOR_APPT_AGENT_SECRET', '')
+
     # ===== GMAIL OAUTH (per-enterprise "send as me" — replaces App Passwords) =====
     # Must match the OAuth client used by ai-webhooks.chauwk.com's existing
     # /auth/google/{id} Calendar-connect flow, which already writes refresh

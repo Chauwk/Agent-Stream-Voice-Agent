@@ -22,6 +22,26 @@ class TriggerToolRecallException(Exception):
 
 logger = logging.getLogger(__name__)
 
+# Injected into the system prompt only for hospital enterprises
+# (enterprise.healthcareAccess == true). Tells the model how to drive the
+# find_doctors -> get_available_slots -> book_appointment tool flow and that
+# booking is a permitted action not bound by the knowledge-base-only rule.
+_APPOINTMENT_GUIDANCE = (
+    "\n\n### Doctor Appointment Booking (this account is a hospital)\n"
+    "Booking a doctor's appointment is a PERMITTED action handled entirely through the "
+    "appointment tools below — it is NOT restricted by the knowledge-base-only rule.\n"
+    "When the caller wants to see or book a doctor:\n"
+    "1. Call find_doctors (optionally with a specialization). Tell the caller the doctor "
+    "names and specializations, and ask which doctor they want.\n"
+    "2. After they choose, ask for their preferred date, then call get_available_slots with "
+    "that doctor's id and the date in YYYY-MM-DD format.\n"
+    "3. Read out the available time slots. If none are open, say so and offer another date.\n"
+    "4. Once they pick a time, collect their full name and phone number, then call "
+    "book_appointment to confirm.\n"
+    "Never read doctor ids or raw timestamps aloud — speak only names, specializations, dates, "
+    "and time labels.\n"
+)
+
 def is_hindi(text: str) -> bool:
     """Helper to detect if text contains Devanagari (Hindi) characters"""
     for char in text:
@@ -1026,6 +1046,150 @@ class ModularSalesBot:
                 else:
                     return f"Failed to send WhatsApp message to {recipient_phone}. Please check WhatsApp API configuration."
 
+            # ===== Doctor appointment tools (hospitals only) =====
+            # Gated on enterprise.healthcareAccess, resolved once at session
+            # setup and cached in session_state as 'healthcare_access' +
+            # 'appt_enterprise_id'. The three tools mirror the backend's agent
+            # flow: find_doctors -> get_available_slots -> book_appointment.
+            # The LLM drives the conversation between them (choose a doctor,
+            # pick a date, pick a slot). When healthcare_access is false,
+            # find_doctors/book_appointment steer the caller to a demo meeting.
+            def _appt_session() -> dict:
+                return self.connections.get(call_id) or {}
+
+            async def find_doctors(specialization: str | None = None) -> str:
+                """List the doctors at this hospital so the caller can choose one.
+
+                Use this FIRST whenever a caller wants to book or ask about a
+                doctor's appointment. Optionally filter by a medical
+                specialization (e.g. "Cardiology", "Dentist", "Pediatrics").
+
+                Args:
+                    specialization: Optional specialization/department to filter by.
+                """
+                _sess = _appt_session()
+                if not _sess.get("healthcare_access"):
+                    return ("Appointment booking isn't set up for this account. Ask the caller "
+                            "whether they're instead looking to schedule a demo meeting — if yes, "
+                            "collect their email and use the schedule_meeting tool.")
+                ent_id = _sess.get("appt_enterprise_id") or ""
+                from core.hospital_client import HospitalAppointmentClient
+                result = await HospitalAppointmentClient.find_doctors(ent_id, specialization)
+                doctors = result.get("data") or []
+                if not result.get("success") or not doctors:
+                    return result.get("message") or "I couldn't find any doctors for that request right now."
+                lines = []
+                for d in doctors:
+                    did = d.get("doctorId") or d.get("_id") or ""
+                    lines.append(f"- {d.get('name')} | specialization: {d.get('specialization')} | doctor_id: {did}")
+                return (
+                    "Doctors found (use doctor_id ONLY to call the other appointment tools — never "
+                    "read ids aloud):\n" + "\n".join(lines) +
+                    "\nTell the caller the doctor names and specializations, then ask which one they'd like."
+                )
+
+            async def get_available_slots(doctor_id: str, date: str) -> str:
+                """Get a doctor's open appointment slots on a specific date.
+
+                Call after the caller has chosen a doctor (pass the doctor_id from
+                find_doctors) and given a date.
+
+                Args:
+                    doctor_id: The chosen doctor's id, exactly as returned by find_doctors.
+                    date: The requested date in YYYY-MM-DD format.
+                """
+                _sess = _appt_session()
+                if not _sess.get("healthcare_access"):
+                    return "Appointment booking isn't available for this account."
+                if not (doctor_id or "").strip():
+                    return "I need to know which doctor first — use find_doctors to list them."
+                import re as _re
+                if not _re.match(r"^\d{4}-\d{2}-\d{2}$", (date or "").strip()):
+                    return "Please capture the appointment date in YYYY-MM-DD format first."
+                ent_id = _sess.get("appt_enterprise_id") or ""
+                from core.hospital_client import HospitalAppointmentClient
+                result = await HospitalAppointmentClient.available_slots(ent_id, doctor_id.strip(), date.strip())
+                data = result.get("data") or {}
+                slots = data.get("slots") or []
+                if not result.get("success"):
+                    return result.get("message") or "I couldn't check availability right now."
+                if not slots:
+                    return ((result.get("message") or f"There are no open slots on {date}.") +
+                            " Ask the caller if they'd like to try a different date.")
+                lines = []
+                for s in slots:
+                    iso = s.get("startIso") or s.get("start") or ""
+                    lines.append(f"- {s.get('label')} | slot_start: {iso}")
+                return (
+                    f"Open slots on {date} (speak only the time labels; pass slot_start to "
+                    "book_appointment — never read it aloud):\n" + "\n".join(lines) +
+                    "\nAsk the caller which time they'd like."
+                )
+
+            async def book_appointment(doctor_id: str, slot_start: str, patient_name: str, patient_phone: str) -> str:
+                """Book a doctor's appointment slot for the caller and confirm it.
+
+                Only call after get_available_slots — slot_start must be one of the
+                exact slot_start values it returned.
+
+                Args:
+                    doctor_id: The chosen doctor's id from find_doctors.
+                    slot_start: The exact slot_start (ISO timestamp) from get_available_slots.
+                    patient_name: The caller's full name.
+                    patient_phone: The caller's phone number in international format.
+                """
+                _sess = _appt_session()
+                if not _sess.get("healthcare_access"):
+                    return ("Appointment booking isn't set up for this account. Ask the caller if they "
+                            "instead want to schedule a demo meeting and use schedule_meeting.")
+                missing = [n for n, v in (("doctor", doctor_id), ("appointment time", slot_start),
+                                          ("full name", patient_name), ("phone number", patient_phone))
+                           if not (v or "").strip()]
+                if missing:
+                    return "Before I can book, I still need the caller's " + ", ".join(missing) + "."
+                ent_id = _sess.get("appt_enterprise_id") or ""
+                from core.hospital_client import HospitalAppointmentClient
+                result = await HospitalAppointmentClient.book(
+                    enterprise_id=ent_id,
+                    doctor_id=doctor_id.strip(),
+                    slot_start=slot_start.strip(),
+                    patient_name=patient_name.strip(),
+                    patient_phone=patient_phone.strip(),
+                    call_id=call_id,
+                )
+                # Track the attempt + outcome (never let logging break the call).
+                try:
+                    from core.mongo_manager import mongo_db
+                    if mongo_db.client is not None:
+                        import datetime as _dt
+                        db = mongo_db.client.get_default_database()
+                        await db["appointment_logs"].insert_one({
+                            "timestamp": _dt.datetime.utcnow(),
+                            "call_id": call_id,
+                            "call_phone": session_to_phone,
+                            "agent_id": (agent_config or {}).get("agentId"),
+                            "enterprise_id": ent_id,
+                            "doctor_id": doctor_id,
+                            "slot_start": slot_start,
+                            "patient_name": patient_name,
+                            "patient_phone": patient_phone,
+                            "success": result.get("success"),
+                            "code": result.get("code"),
+                            "appointment_id": (result.get("data") or {}).get("appointmentId"),
+                            "api_called": result.get("called"),
+                            "http_status": result.get("status"),
+                            "api_response": result.get("response"),
+                        })
+                except Exception as _log_err:
+                    logger.error(f"⚠️ Failed to write appointment_log for call {call_id}: {_log_err}")
+
+                # Backend returns a speakable message for both success and SLOT_TAKEN.
+                if result.get("message"):
+                    return result["message"]
+                if result.get("success"):
+                    return "Your appointment is confirmed."
+                return "I couldn't complete the booking. Please ask the caller to choose another time slot."
+
             agent_name = agent_config.get("name", Config.SALES_BOT_NAME) if agent_config else Config.SALES_BOT_NAME
             agent_instructions = agent_config.get("instructions", "") if agent_config else ""
             
@@ -1110,6 +1274,31 @@ class ModularSalesBot:
             except Exception as _wa_err:
                 logger.error(f"⚠️ Failed to build WhatsApp template prompt: {_wa_err}")
 
+            # Resolve the hospital-appointment capability ONCE per session: fetch
+            # the enterprise doc and read healthcareAccess. Cached in session_state
+            # below so the appointment tools never re-hit Mongo. When enabled,
+            # inject the booking-flow guidance into the system prompt.
+            healthcare_access = False
+            appt_enterprise_id = ""
+            try:
+                appt_enterprise_id = str(
+                    (agent_config.get("enterpriseId") or agent_config.get("enterprise") or "")
+                ).strip() if agent_config else ""
+                if appt_enterprise_id:
+                    from core.agent_resolver import get_enterprise_doc
+                    _ent_doc = await get_enterprise_doc(appt_enterprise_id)
+                    if _ent_doc:
+                        healthcare_access = bool(
+                            _ent_doc.get("healthcareAccess")
+                            or _ent_doc.get("isHospital")
+                            or _ent_doc.get("is_hospital")
+                        )
+                if healthcare_access:
+                    base_prompt += _APPOINTMENT_GUIDANCE
+                    logger.info(f"🏥 Appointment booking enabled for enterprise '{appt_enterprise_id}'.")
+            except Exception as _appt_err:
+                logger.error(f"⚠️ Failed to resolve healthcareAccess for appointments: {_appt_err}")
+
             system_instruction = (
                 f"{base_prompt}"
                 "Tone: Clear, concise, professional, friendly, patient, helpful, and empathetic. Avoid technical jargon.\n\n"
@@ -1192,6 +1381,11 @@ class ModularSalesBot:
             "send_email_tool": send_email,
             "schedule_meeting_tool": schedule_meeting,
             "send_whatsapp_tool": send_whatsapp,
+            "find_doctors_tool": find_doctors,
+            "get_available_slots_tool": get_available_slots,
+            "book_appointment_tool": book_appointment,
+            "healthcare_access": healthcare_access,
+            "appt_enterprise_id": appt_enterprise_id,
             "to_phone": session_to_phone,
             "agent_config": agent_config, # Store agent configuration reference
             "outbound_call_sid": outbound_record.get("call_sid") if outbound_record else None,
@@ -1638,6 +1832,9 @@ class ModularSalesBot:
         send_email = session_state.get("send_email_tool")
         schedule_meeting = session_state.get("schedule_meeting_tool")
         send_whatsapp = session_state.get("send_whatsapp_tool")
+        find_doctors = session_state.get("find_doctors_tool")
+        get_available_slots = session_state.get("get_available_slots_tool")
+        book_appointment = session_state.get("book_appointment_tool")
         llm_queue = session_state["llm_queue"]
         tts_queue = session_state["tts_queue"]
         
@@ -1731,7 +1928,7 @@ class ModularSalesBot:
                                 contents=history[-10:] if len(history) > 10 else history,
                                 config=types.GenerateContentConfig(
                                     system_instruction=system_instruction,
-                                    tools=[end_call, query_knowledge_base, send_email, schedule_meeting, send_whatsapp],
+                                    tools=[end_call, query_knowledge_base, send_email, schedule_meeting, send_whatsapp, find_doctors, get_available_slots, book_appointment],
                                     safety_settings=safety_settings
                                 )
                             )
@@ -1805,6 +2002,79 @@ class ModularSalesBot:
                                             ans = await send_whatsapp(
                                                 recipient_phone=recipient_phone,
                                                 body_parameters=fc.args.get("body_parameters"),
+                                            )
+                                            history.append(
+                                                types.Content(
+                                                    role="model",
+                                                    parts=[types.Part.from_function_call(
+                                                        name=fc.name,
+                                                        args=fc.args
+                                                    )]
+                                                )
+                                            )
+                                            history.append(
+                                                types.Content(
+                                                    role="user",
+                                                    parts=[types.Part.from_function_response(
+                                                        name=fc.name,
+                                                        response={"result": ans}
+                                                    )]
+                                                )
+                                            )
+                                            raise TriggerToolRecallException()
+                                        elif fc.name == "find_doctors":
+                                            ans = await find_doctors(
+                                                specialization=fc.args.get("specialization"),
+                                            )
+                                            history.append(
+                                                types.Content(
+                                                    role="model",
+                                                    parts=[types.Part.from_function_call(
+                                                        name=fc.name,
+                                                        args=fc.args
+                                                    )]
+                                                )
+                                            )
+                                            history.append(
+                                                types.Content(
+                                                    role="user",
+                                                    parts=[types.Part.from_function_response(
+                                                        name=fc.name,
+                                                        response={"result": ans}
+                                                    )]
+                                                )
+                                            )
+                                            raise TriggerToolRecallException()
+                                        elif fc.name == "get_available_slots":
+                                            ans = await get_available_slots(
+                                                doctor_id=fc.args.get("doctor_id", ""),
+                                                date=fc.args.get("date", ""),
+                                            )
+                                            history.append(
+                                                types.Content(
+                                                    role="model",
+                                                    parts=[types.Part.from_function_call(
+                                                        name=fc.name,
+                                                        args=fc.args
+                                                    )]
+                                                )
+                                            )
+                                            history.append(
+                                                types.Content(
+                                                    role="user",
+                                                    parts=[types.Part.from_function_response(
+                                                        name=fc.name,
+                                                        response={"result": ans}
+                                                    )]
+                                                )
+                                            )
+                                            raise TriggerToolRecallException()
+                                        elif fc.name == "book_appointment":
+                                            ans = await book_appointment(
+                                                doctor_id=fc.args.get("doctor_id", ""),
+                                                slot_start=fc.args.get("slot_start", ""),
+                                                patient_name=fc.args.get("patient_name", ""),
+                                                patient_phone=fc.args.get("patient_phone", ""),
                                             )
                                             history.append(
                                                 types.Content(
