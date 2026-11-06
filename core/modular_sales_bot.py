@@ -35,9 +35,12 @@ _APPOINTMENT_GUIDANCE = (
     "names and specializations, and ask which doctor they want.\n"
     "2. After they choose, ask for their preferred date, then call get_available_slots with "
     "that doctor's id and the date in YYYY-MM-DD format.\n"
-    "3. Read out the available time slots. If none are open, say so and offer another date.\n"
-    "4. Once they pick a time, collect their full name and phone number, then call "
-    "book_appointment to confirm.\n"
+    "3. Read out the available time slots, AND tell the caller where the doctor will be that day "
+    "(the location from get_available_slots) — e.g. 'the doctor is available at Indiranagar, "
+    "Bangalore that day; would you like to book the slot?' Get their confirmation on the location. "
+    "If none are open, say so and offer another date.\n"
+    "4. Once they pick a time and confirm the location, collect their full name and phone number, "
+    "then call book_appointment to confirm.\n"
     "Never read doctor ids or raw timestamps aloud — speak only names, specializations, dates, "
     "and time labels.\n"
 )
@@ -1120,9 +1123,16 @@ class ModularSalesBot:
                 for s in slots:
                     iso = s.get("startIso") or s.get("start") or ""
                     lines.append(f"- {s.get('label')} | slot_start: {iso}")
+                _loc = data.get("location") or {}
+                _loc_str = ", ".join(x for x in [_loc.get("area"), _loc.get("city")] if x) if isinstance(_loc, dict) else ""
+                loc_line = (
+                    f"\nOn {date} the doctor will be at: {_loc_str}. Tell the caller the doctor is "
+                    "available at this location and ask whether they're willing to book the slot there "
+                    "before you proceed." if _loc_str else ""
+                )
                 return (
                     f"Open slots on {date} (speak only the time labels; pass slot_start to "
-                    "book_appointment — never read it aloud):\n" + "\n".join(lines) +
+                    "book_appointment — never read it aloud):\n" + "\n".join(lines) + loc_line +
                     "\nAsk the caller which time they'd like."
                 )
 
