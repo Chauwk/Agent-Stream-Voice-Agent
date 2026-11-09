@@ -1158,6 +1158,22 @@ class ModularSalesBot:
                 if missing:
                     return "Before I can book, I still need the caller's " + ", ".join(missing) + "."
                 ent_id = _sess.get("appt_enterprise_id") or ""
+
+                # Idempotency guard. The LLM can re-emit book_appointment during the
+                # tool-recall loop (or as a parallel call). The first call books the
+                # slot; a second identical call hits the backend's unique-slot index and
+                # comes back SLOT_TAKEN — which would wrongly tell the caller their slot
+                # was taken even though it IS booked. Cache a successful booking per
+                # (doctor, slot) and replay the same confirmation instead of re-calling
+                # the API. (Mirrors the send_whatsapp dedupe above.)
+                import time as _t
+                _recent = _sess.setdefault("_recent_bookings", {}) if isinstance(_sess, dict) else {}
+                _bkey = (doctor_id.strip(), slot_start.strip())
+                _prev = _recent.get(_bkey)
+                if _prev and (_t.time() - _prev["ts"]) < 180:
+                    logger.info(f"🚫 Duplicate book_appointment for {_bkey} on call {call_id} suppressed; replaying confirmation.")
+                    return _prev["message"]
+
                 from core.hospital_client import HospitalAppointmentClient
                 result = await HospitalAppointmentClient.book(
                     enterprise_id=ent_id,
@@ -1193,11 +1209,15 @@ class ModularSalesBot:
                 except Exception as _log_err:
                     logger.error(f"⚠️ Failed to write appointment_log for call {call_id}: {_log_err}")
 
-                # Backend returns a speakable message for both success and SLOT_TAKEN.
+                # On success, cache the confirmation so a re-emitted call replays it
+                # (instead of re-hitting the API and getting SLOT_TAKEN for our own slot).
+                if result.get("success"):
+                    _msg = result.get("message") or "Your appointment is confirmed."
+                    _recent[_bkey] = {"ts": _t.time(), "message": _msg}
+                    return _msg
+                # Genuine failure (e.g. SLOT_TAKEN on a slot we did NOT just book): speak it.
                 if result.get("message"):
                     return result["message"]
-                if result.get("success"):
-                    return "Your appointment is confirmed."
                 return "I couldn't complete the booking. Please ask the caller to choose another time slot."
 
             agent_name = agent_config.get("name", Config.SALES_BOT_NAME) if agent_config else Config.SALES_BOT_NAME
