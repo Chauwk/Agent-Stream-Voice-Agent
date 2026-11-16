@@ -101,8 +101,12 @@ class HospitalAppointmentClient:
         patient_name: str,
         patient_phone: str,
         call_id: Optional[str] = None,
+        source: Optional[str] = None,
     ) -> dict:
-        """Book a slot (slot_start is an ISO string from available_slots)."""
+        """Book a slot (slot_start is an ISO string from available_slots).
+
+        source="web" marks a Website Chat booking; omitted = phone ("voice_agent").
+        """
         payload = {
             "enterpriseId": enterprise_id,
             "doctorId": doctor_id,
@@ -112,6 +116,8 @@ class HospitalAppointmentClient:
         }
         if call_id:
             payload["callId"] = call_id
+        if source:
+            payload["source"] = source
         return await cls._post("/book", payload)
 
     @classmethod

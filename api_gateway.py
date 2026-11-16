@@ -449,6 +449,26 @@ async def browser_stream_endpoint(websocket: WebSocket):
             await sales_bot_engine.cleanup_connections(stream_id)
 
 
+# Website Chat is one HTTP request per message, so the appointment state (doctors,
+# selected doctor/date, offered slots, bookings) is kept here per chat session for
+# 2 hours. Without a session_id each message starts fresh; the tools still resolve
+# doctors by name and dates from words, so booking keeps working.
+_CHAT_APPT_STATE: Dict[str, Dict[str, Any]] = {}
+_CHAT_APPT_TTL_SECONDS = 2 * 60 * 60
+
+
+def _chat_appt_state(agent_id: str, session_id: str) -> dict:
+    import time as _time
+    now = _time.time()
+    for key in [k for k, v in _CHAT_APPT_STATE.items() if now - v["ts"] > _CHAT_APPT_TTL_SECONDS]:
+        _CHAT_APPT_STATE.pop(key, None)
+    if not session_id:
+        return {}
+    entry = _CHAT_APPT_STATE.setdefault(f"{agent_id}|{session_id}", {"ts": now, "state": {}})
+    entry["ts"] = now
+    return entry["state"]
+
+
 @app.post("/api/v1/chat/text", include_in_schema=False)
 async def browser_chat_text_endpoint(request: Request):
     """
@@ -465,6 +485,7 @@ async def browser_chat_text_endpoint(request: Request):
     agent_id = (body.get("agent_id") or "default").strip()
     message = (body.get("message") or "").strip()
     history_in = body.get("history") or []  # [{role: "user"|"model", text: "..."}]
+    chat_session_id = str(body.get("session_id") or "").strip()[:120]
 
     if not message:
         return JSONResponse({"success": False, "error": "message is required"}, status_code=400)
@@ -673,6 +694,73 @@ async def browser_chat_text_endpoint(request: Request):
         return (f"Meeting successfully booked for {meeting_date} at {meeting_time}." if result["success"]
                 else f"Meeting could not be booked: {result['reason']}")
 
+    # ---- Doctor appointments (only when the agent's enterprise has healthcareAccess) ----
+    chat_tools = [query_knowledge_base, send_email, schedule_meeting, send_whatsapp]
+    appt_toolkit = None
+    try:
+        _ent_id = str(agent_config.get("enterpriseId") or agent_config.get("enterprise") or "").strip()
+        _healthcare = False
+        if _ent_id:
+            from core.agent_resolver import get_enterprise_doc
+            _ent = await get_enterprise_doc(_ent_id)
+            _healthcare = bool(_ent and (_ent.get("healthcareAccess") or _ent.get("isHospital") or _ent.get("is_hospital")))
+        if _healthcare:
+            from core.appointment_tools import AppointmentToolkit
+            from core.appointment_prompt import build_appointment_guidance
+            appt_toolkit = AppointmentToolkit(
+                enterprise_id=_ent_id,
+                healthcare_access=True,
+                state=_chat_appt_state(agent_id, chat_session_id),
+                call_id=chat_session_id or f"chat_{uuid.uuid4().hex[:8]}",
+                channel="chat",
+                call_phone="text-chat",
+                agent_id=agent_config.get("agentId") or agent_id,
+            )
+            system_instruction = system_instruction + build_appointment_guidance()
+
+            async def find_doctors(specialization: str | None = None) -> str:
+                """List the doctors at this hospital, with where and when each one works.
+
+                Use this FIRST whenever the user wants to book or ask about a doctor's
+                appointment, or asks where a doctor sits / which location or branch a
+                doctor is at. The result includes each doctor's default location, weekly
+                session locations (with days and times) and upcoming specific-date
+                locations, so location questions can be answered without asking for a
+                date. Optionally filter by a medical specialization.
+
+                Args:
+                    specialization: Optional specialization/department to filter by.
+                """
+                return await appt_toolkit.find_doctors(specialization)
+
+            async def get_available_slots(doctor_id: str, date: str) -> str:
+                """Get a doctor's open appointment slots (with the location of each) on a date.
+
+                Args:
+                    doctor_id: The chosen doctor's id, exactly as returned by find_doctors.
+                    date: The date as YYYY-MM-DD, or the user's words such as "today",
+                        "tomorrow", "Monday" or "20 November" (converted by the system).
+                """
+                return await appt_toolkit.get_available_slots(doctor_id, date)
+
+            async def book_appointment(doctor_id: str, slot_start: str, patient_name: str, patient_phone: str) -> str:
+                """Book a doctor's appointment slot for the user and confirm it.
+
+                Only call after get_available_slots, for one of the times it offered.
+
+                Args:
+                    doctor_id: The chosen doctor's id from find_doctors.
+                    slot_start: The exact slot_start from get_available_slots, or the chosen
+                        time such as "7:30 PM" (the selected date is used).
+                    patient_name: The patient's full name.
+                    patient_phone: The patient's phone number in international format.
+                """
+                return await appt_toolkit.book_appointment(doctor_id, slot_start, patient_name, patient_phone)
+
+            chat_tools += [find_doctors, get_available_slots, book_appointment]
+    except Exception as _appt_err:
+        logger.error(f"⚠️ [Browser Chat] Appointment tools unavailable for agent '{agent_id}': {_appt_err}")
+
     try:
         from google.genai import types
 
@@ -688,8 +776,9 @@ async def browser_chat_text_endpoint(request: Request):
             model=Config.GEMINI_MODEL,
             contents=history,
             config=types.GenerateContentConfig(
-                system_instruction=system_instruction,
-                tools=[query_knowledge_base, send_email, schedule_meeting, send_whatsapp],
+                # + today's date and the booking state for hospital agents
+                system_instruction=system_instruction + (appt_toolkit.state_prompt() if appt_toolkit else ""),
+                tools=chat_tools,
             ),
         )
         reply_text = (response.text or "").strip()

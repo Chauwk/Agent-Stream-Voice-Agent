@@ -23,28 +23,9 @@ class TriggerToolRecallException(Exception):
 
 logger = logging.getLogger(__name__)
 
-# Injected into the system prompt only for hospital enterprises
-# (enterprise.healthcareAccess == true). Tells the model how to drive the
-# find_doctors -> get_available_slots -> book_appointment tool flow and that
-# booking is a permitted action not bound by the knowledge-base-only rule.
-_APPOINTMENT_GUIDANCE = (
-    "\n\n### Doctor Appointment Booking (this account is a hospital)\n"
-    "Booking a doctor's appointment is a PERMITTED action handled entirely through the "
-    "appointment tools below — it is NOT restricted by the knowledge-base-only rule.\n"
-    "When the caller wants to see or book a doctor:\n"
-    "1. Call find_doctors (optionally with a specialization). Tell the caller the doctor "
-    "names and specializations, and ask which doctor they want.\n"
-    "2. After they choose, ask for their preferred date, then call get_available_slots with "
-    "that doctor's id and the date in YYYY-MM-DD format.\n"
-    "3. Read out the available time slots, AND tell the caller where the doctor will be that day "
-    "(the location from get_available_slots) — e.g. 'the doctor is available at Indiranagar, "
-    "Bangalore that day; would you like to book the slot?' Get their confirmation on the location. "
-    "If none are open, say so and offer another date.\n"
-    "4. Once they pick a time and confirm the location, collect their full name and phone number, "
-    "then call book_appointment to confirm.\n"
-    "Never read doctor ids or raw timestamps aloud — speak only names, specializations, dates, "
-    "and time labels.\n"
-)
+# Doctor-appointment instructions for hospital enterprises live in
+# core/appointment_prompt.py (default text + per-agent override from the portal).
+from core.appointment_prompt import build_appointment_guidance
 
 def is_hindi(text: str) -> bool:
     """Helper to detect if text contains Devanagari (Hindi) characters"""
@@ -1134,165 +1115,60 @@ class ModularSalesBot:
             def _appt_session() -> dict:
                 return self.connections.get(call_id) or {}
 
+            def _appt_toolkit():
+                """This call's AppointmentToolkit (created once healthcareAccess is known)."""
+                tk = _appt_session().get("appt_toolkit")
+                if tk is None:
+                    from core.appointment_tools import AppointmentToolkit
+                    tk = AppointmentToolkit(enterprise_id="", healthcare_access=False, call_id=call_id,
+                                            channel="phone", call_phone=session_to_phone)
+                return tk
+
+            # The bodies live in core/appointment_tools.py (shared with Website Chat). It keeps
+            # the selected doctor / date / offered slots for the whole call, converts dates,
+            # rejects invented doctor ids, merges duplicate bookings and logs every call.
             async def find_doctors(specialization: str | None = None) -> str:
-                """List the doctors at this hospital so the caller can choose one.
+                """List the doctors at this hospital, with where and when each one works.
 
                 Use this FIRST whenever a caller wants to book or ask about a
-                doctor's appointment. Optionally filter by a medical
+                doctor's appointment, or asks where a doctor sits / which location
+                or branch a doctor is at. The result includes each doctor's default
+                location, weekly session locations (with days and times) and
+                upcoming specific-date locations, so location questions can be
+                answered without asking for a date. Optionally filter by a medical
                 specialization (e.g. "Cardiology", "Dentist", "Pediatrics").
 
                 Args:
                     specialization: Optional specialization/department to filter by.
                 """
-                _sess = _appt_session()
-                if not _sess.get("healthcare_access"):
-                    return ("Appointment booking isn't set up for this account. Ask the caller "
-                            "whether they're instead looking to schedule a demo meeting — if yes, "
-                            "collect their email and use the schedule_meeting tool.")
-                ent_id = _sess.get("appt_enterprise_id") or ""
-                from core.hospital_client import HospitalAppointmentClient
-                result = await HospitalAppointmentClient.find_doctors(ent_id, specialization)
-                doctors = result.get("data") or []
-                if not result.get("success") or not doctors:
-                    return result.get("message") or "I couldn't find any doctors for that request right now."
-                lines = []
-                for d in doctors:
-                    did = d.get("doctorId") or d.get("_id") or ""
-                    lines.append(f"- {d.get('name')} | specialization: {d.get('specialization')} | doctor_id: {did}")
-                return (
-                    "Doctors found (use doctor_id ONLY to call the other appointment tools — never "
-                    "read ids aloud):\n" + "\n".join(lines) +
-                    "\nTell the caller the doctor names and specializations, then ask which one they'd like."
-                )
+                return await _appt_toolkit().find_doctors(specialization)
 
             async def get_available_slots(doctor_id: str, date: str) -> str:
-                """Get a doctor's open appointment slots on a specific date.
+                """Get a doctor's open appointment slots (with the location of each) on a date.
 
                 Call after the caller has chosen a doctor (pass the doctor_id from
                 find_doctors) and given a date.
 
                 Args:
                     doctor_id: The chosen doctor's id, exactly as returned by find_doctors.
-                    date: The requested date in YYYY-MM-DD format.
+                    date: The date as YYYY-MM-DD, or the caller's words such as "today",
+                        "tomorrow", "Monday" or "20 November" (converted by the system).
                 """
-                _sess = _appt_session()
-                if not _sess.get("healthcare_access"):
-                    return "Appointment booking isn't available for this account."
-                if not (doctor_id or "").strip():
-                    return "I need to know which doctor first — use find_doctors to list them."
-                import re as _re
-                if not _re.match(r"^\d{4}-\d{2}-\d{2}$", (date or "").strip()):
-                    return "Please capture the appointment date in YYYY-MM-DD format first."
-                ent_id = _sess.get("appt_enterprise_id") or ""
-                from core.hospital_client import HospitalAppointmentClient
-                result = await HospitalAppointmentClient.available_slots(ent_id, doctor_id.strip(), date.strip())
-                data = result.get("data") or {}
-                slots = data.get("slots") or []
-                if not result.get("success"):
-                    return result.get("message") or "I couldn't check availability right now."
-                if not slots:
-                    return ((result.get("message") or f"There are no open slots on {date}.") +
-                            " Ask the caller if they'd like to try a different date.")
-                lines = []
-                for s in slots:
-                    iso = s.get("startIso") or s.get("start") or ""
-                    lines.append(f"- {s.get('label')} | slot_start: {iso}")
-                _loc = data.get("location") or {}
-                _loc_str = ", ".join(x for x in [_loc.get("area"), _loc.get("city")] if x) if isinstance(_loc, dict) else ""
-                loc_line = (
-                    f"\nOn {date} the doctor will be at: {_loc_str}. Tell the caller the doctor is "
-                    "available at this location and ask whether they're willing to book the slot there "
-                    "before you proceed." if _loc_str else ""
-                )
-                return (
-                    f"Open slots on {date} (speak only the time labels; pass slot_start to "
-                    "book_appointment — never read it aloud):\n" + "\n".join(lines) + loc_line +
-                    "\nAsk the caller which time they'd like."
-                )
+                return await _appt_toolkit().get_available_slots(doctor_id, date)
 
             async def book_appointment(doctor_id: str, slot_start: str, patient_name: str, patient_phone: str) -> str:
                 """Book a doctor's appointment slot for the caller and confirm it.
 
-                Only call after get_available_slots — slot_start must be one of the
-                exact slot_start values it returned.
+                Only call after get_available_slots, for one of the times it offered.
 
                 Args:
                     doctor_id: The chosen doctor's id from find_doctors.
-                    slot_start: The exact slot_start (ISO timestamp) from get_available_slots.
+                    slot_start: The exact slot_start from get_available_slots, or the chosen
+                        time such as "7:30 PM" (the selected date is used).
                     patient_name: The caller's full name.
                     patient_phone: The caller's phone number in international format.
                 """
-                _sess = _appt_session()
-                if not _sess.get("healthcare_access"):
-                    return ("Appointment booking isn't set up for this account. Ask the caller if they "
-                            "instead want to schedule a demo meeting and use schedule_meeting.")
-                missing = [n for n, v in (("doctor", doctor_id), ("appointment time", slot_start),
-                                          ("full name", patient_name), ("phone number", patient_phone))
-                           if not (v or "").strip()]
-                if missing:
-                    return "Before I can book, I still need the caller's " + ", ".join(missing) + "."
-                ent_id = _sess.get("appt_enterprise_id") or ""
-
-                # Idempotency guard. The LLM can re-emit book_appointment during the
-                # tool-recall loop (or as a parallel call). The first call books the
-                # slot; a second identical call hits the backend's unique-slot index and
-                # comes back SLOT_TAKEN — which would wrongly tell the caller their slot
-                # was taken even though it IS booked. Cache a successful booking per
-                # (doctor, slot) and replay the same confirmation instead of re-calling
-                # the API. (Mirrors the send_whatsapp dedupe above.)
-                import time as _t
-                _recent = _sess.setdefault("_recent_bookings", {}) if isinstance(_sess, dict) else {}
-                _bkey = (doctor_id.strip(), slot_start.strip())
-                _prev = _recent.get(_bkey)
-                if _prev and (_t.time() - _prev["ts"]) < 180:
-                    logger.info(f"🚫 Duplicate book_appointment for {_bkey} on call {call_id} suppressed; replaying confirmation.")
-                    return _prev["message"]
-
-                from core.hospital_client import HospitalAppointmentClient
-                result = await HospitalAppointmentClient.book(
-                    enterprise_id=ent_id,
-                    doctor_id=doctor_id.strip(),
-                    slot_start=slot_start.strip(),
-                    patient_name=patient_name.strip(),
-                    patient_phone=patient_phone.strip(),
-                    call_id=call_id,
-                )
-                # Track the attempt + outcome (never let logging break the call).
-                try:
-                    from core.mongo_manager import mongo_db
-                    if mongo_db.client is not None:
-                        import datetime as _dt
-                        db = mongo_db.client.get_default_database()
-                        await db["appointment_logs"].insert_one({
-                            "timestamp": _dt.datetime.utcnow(),
-                            "call_id": call_id,
-                            "call_phone": session_to_phone,
-                            "agent_id": (agent_config or {}).get("agentId"),
-                            "enterprise_id": ent_id,
-                            "doctor_id": doctor_id,
-                            "slot_start": slot_start,
-                            "patient_name": patient_name,
-                            "patient_phone": patient_phone,
-                            "success": result.get("success"),
-                            "code": result.get("code"),
-                            "appointment_id": (result.get("data") or {}).get("appointmentId"),
-                            "api_called": result.get("called"),
-                            "http_status": result.get("status"),
-                            "api_response": result.get("response"),
-                        })
-                except Exception as _log_err:
-                    logger.error(f"⚠️ Failed to write appointment_log for call {call_id}: {_log_err}")
-
-                # On success, cache the confirmation so a re-emitted call replays it
-                # (instead of re-hitting the API and getting SLOT_TAKEN for our own slot).
-                if result.get("success"):
-                    _msg = result.get("message") or "Your appointment is confirmed."
-                    _recent[_bkey] = {"ts": _t.time(), "message": _msg}
-                    return _msg
-                # Genuine failure (e.g. SLOT_TAKEN on a slot we did NOT just book): speak it.
-                if result.get("message"):
-                    return result["message"]
-                return "I couldn't complete the booking. Please ask the caller to choose another time slot."
+                return await _appt_toolkit().book_appointment(doctor_id, slot_start, patient_name, patient_phone)
 
             agent_name = agent_config.get("name", Config.SALES_BOT_NAME) if agent_config else Config.SALES_BOT_NAME
             agent_instructions = agent_config.get("instructions", "") if agent_config else ""
@@ -1398,10 +1274,21 @@ class ModularSalesBot:
                             or _ent_doc.get("is_hospital")
                         )
                 if healthcare_access:
-                    base_prompt += _APPOINTMENT_GUIDANCE
+                    # Booking instructions live in the backend only (core/appointment_prompt.py).
+                    base_prompt += build_appointment_guidance()
                     logger.info(f"🏥 Appointment booking enabled for enterprise '{appt_enterprise_id}'.")
             except Exception as _appt_err:
                 logger.error(f"⚠️ Failed to resolve healthcareAccess for appointments: {_appt_err}")
+
+            from core.appointment_tools import AppointmentToolkit
+            appt_toolkit = AppointmentToolkit(
+                enterprise_id=appt_enterprise_id,
+                healthcare_access=healthcare_access,
+                call_id=call_id,
+                channel="phone",
+                call_phone=session_to_phone,
+                agent_id=(agent_config or {}).get("agentId") or "",
+            )
 
             system_instruction = (
                 f"{base_prompt}"
@@ -1509,6 +1396,7 @@ class ModularSalesBot:
             "book_appointment_tool": book_appointment,
             "healthcare_access": healthcare_access,
             "appt_enterprise_id": appt_enterprise_id,
+            "appt_toolkit": appt_toolkit,
             "to_phone": session_to_phone,
             "agent_config": agent_config, # Store agent configuration reference
             "outbound_call_sid": outbound_record.get("call_sid") if outbound_record else None,
@@ -2050,7 +1938,13 @@ class ModularSalesBot:
                                 model=Config.GEMINI_MODEL,
                                 contents=history[-10:] if len(history) > 10 else history,
                                 config=types.GenerateContentConfig(
-                                    system_instruction=system_instruction,
+                                    # + appointment context (today's date, doctors with real ids,
+                                    # selected doctor/date, offered slots) rebuilt every turn, so it
+                                    # survives the 10-message window above.
+                                    system_instruction=system_instruction + (
+                                        session_state["appt_toolkit"].state_prompt()
+                                        if session_state.get("appt_toolkit") else ""
+                                    ),
                                     tools=[t for t in [end_call, query_knowledge_base, send_email, schedule_meeting, send_whatsapp, find_doctors, get_available_slots, book_appointment] if t is not None],
                                     safety_settings=safety_settings
                                 )
