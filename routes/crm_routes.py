@@ -131,11 +131,14 @@ async def get_crm_agent_leads(
         if ObjectId.is_valid(tid):
             agent_clauses.append({"_id": ObjectId(tid)})
 
-    # Also pull logs by enterprise_id (covers records saved without an agent_id)
+    # Also pull logs by enterprise_id (covers records saved without an agent_id).
+    # Only records with NO agent id at all - otherwise every agent of the
+    # enterprise would show the other agents' calls too.
     resolved_enterprise = ent_id or (resolved_agent.get("enterprise") or resolved_agent.get("createdBy") or "" if resolved_agent else "")
     if resolved_enterprise:
+        no_agent_id = [{k: {"$in": [None, ""]}} for k in ("agentId", "agent_id", "agent", "agent_mongo_id")]
         for eid_key in ("enterprise_id", "enterprise", "company_id", "createdBy"):
-            agent_clauses.append({eid_key: resolved_enterprise})
+            agent_clauses.append({"$and": [{eid_key: resolved_enterprise}, *no_agent_id]})
 
     filt = {"$or": agent_clauses} if agent_clauses else {}
 
@@ -472,11 +475,14 @@ async def get_crm_agent_metrics(
         if ObjectId.is_valid(tid):
             agent_clauses.append({"_id": ObjectId(tid)})
 
-    # Also pull logs by enterprise_id (covers records saved without an agent_id)
+    # Also pull logs by enterprise_id (covers records saved without an agent_id).
+    # Only records with NO agent id at all - otherwise every agent of the
+    # enterprise would show the other agents' calls too.
     resolved_enterprise = ent_id or (resolved_agent.get("enterprise") or resolved_agent.get("createdBy") or "" if resolved_agent else "")
     if resolved_enterprise:
+        no_agent_id = [{k: {"$in": [None, ""]}} for k in ("agentId", "agent_id", "agent", "agent_mongo_id")]
         for eid_key in ("enterprise_id", "enterprise", "company_id", "createdBy"):
-            agent_clauses.append({eid_key: resolved_enterprise})
+            agent_clauses.append({"$and": [{eid_key: resolved_enterprise}, *no_agent_id]})
 
     filt = {"$or": agent_clauses} if agent_clauses else {}
 

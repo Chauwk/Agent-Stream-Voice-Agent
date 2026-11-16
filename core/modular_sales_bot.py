@@ -14,6 +14,7 @@ from google import genai
 from sarvamai import SarvamAI, AsyncSarvamAI
 from urllib.parse import quote
 from config import Config
+from core.agent_resolver import normalize_language_code
 from websockets.connection import State
 
 class TriggerToolRecallException(Exception):
@@ -465,12 +466,17 @@ class ModularSalesBot:
         if agent_config:
             speaker = sanitize_sarvam_speaker(agent_config.get("voiceId"))
             lang = default_lang or agent_config.get("language") or Config.SARVAM_LANGUAGE_CODE
-            # Normalize language code for Sarvam
-            if lang and "-" not in lang:
+            norm_lang = normalize_language_code(lang)
+            if norm_lang:
+                lang = norm_lang
+            elif lang and "-" not in lang:
                 lang = f"{lang}-IN"
             return speaker, lang
         def_lang = default_lang or Config.SARVAM_LANGUAGE_CODE
-        if def_lang and "-" not in def_lang:
+        norm_def = normalize_language_code(def_lang)
+        if norm_def:
+            def_lang = norm_def
+        elif def_lang and "-" not in def_lang:
             def_lang = f"{def_lang}-IN"
         return Config.SARVAM_SPEAKER, def_lang
 
@@ -960,35 +966,97 @@ class ModularSalesBot:
                     return f"Meeting could not be booked: {result['reason']}"
 
             # Define send_whatsapp tool
-            async def send_whatsapp(recipient_phone: str, body_parameters: list | None = None) -> str:
+            async def send_whatsapp(recipient_phone: str, customer_name: str = "", body_parameters: list | None = None) -> str:
                 """Send this agent's approved WhatsApp template message to a customer.
 
-                The agent has a single pre-approved template; you do not choose it.
-                Only provide body_parameters when that template requires variables
-                (listed in your instructions), in the exact order shown.
+                The message text is fixed by the agent's pre-approved template; you
+                only say who it goes to. Give the customer's name if they told you.
+                Only provide body_parameters when the template's variables are listed
+                in your instructions, in the exact order shown.
 
                 Args:
                     recipient_phone: The customer's phone number in international format (e.g. +919876543210 or 919876543210).
-                    body_parameters: Ordered list of body variable values (e.g. ["John", "ORD-12345"]); omit when the template has no variables.
+                    customer_name: The customer's name if they told you during the call, otherwise leave empty.
+                    body_parameters: Optional ordered list of body variable values (e.g. ["John", "ORD-12345"]).
                 """
-                from core.whatsapp_client import WhatsAppClient
-                from core.whatsapp_templates import first_template
+                ac_ = agent_config or {}
+                if not bool(ac_.get("isWhatsAppAutomationEnabled") or ac_.get("isWhatsAppEnabled")):
+                    logger.warning(f"send_whatsapp called but WhatsApp automation access is disabled for agent {ac_.get('agentId')}")
+                    return "WhatsApp automation access is not enabled for this agent."
 
-                ac = agent_config or {}
+                # Which template: the agent's OWN template (exotel_agents.whatsappTemplate)
+                # if it has one, otherwise the COMPANY DEFAULT
+                # (enterprises.whatsappAccount.selectedTemplate). Sent through the
+                # Chauwk WhatsApp service, which picks the sending account, adds a
+                # DOCUMENT / IMAGE / VIDEO header from the mediaId and renews
+                # expired media. bodyParams fill {{1}}, {{2}}... in order; a param may
+                # use {customer_name} / {agent_name}, filled from this call.
+                from core.whatsapp_service_client import (
+                    agent_template_payload, load_company_default, send_via_service,
+                )
+                wa_raw = ac_.get("whatsappTemplate") or {}
+                # Tolerate older shapes (a list of templates, or just a name).
+                if isinstance(wa_raw, list):
+                    wa_raw = next((t for t in wa_raw if isinstance(t, dict)),
+                                  {"name": wa_raw[0]} if wa_raw and isinstance(wa_raw[0], str) else {})
+                elif isinstance(wa_raw, str):
+                    wa_raw = {"name": wa_raw}
+                wa_cfg = wa_raw if isinstance(wa_raw, dict) else {}
+                # Chauwk internal agents send from Chauwk's account (no tenantId);
+                # everyone else strictly from their own company's account.
+                use_chauwk_account = bool(ac_.get("whatsappUseChauwkAccount"))
+                enterprise_id = None if use_chauwk_account else (ac_.get("enterpriseId") or ac_.get("enterprise"))
+                enterprise_account = None  # kept for the log record below
 
-                # Gate: WhatsApp must be explicitly enabled for this agent.
-                if not ac.get("isWhatsAppEnabled"):
-                    logger.info(f"🚫 WhatsApp send blocked: isWhatsAppEnabled is off for agent '{ac.get('agentId')}'.")
-                    return "I'm sorry, I'm not able to send a WhatsApp message for this account right now."
+                template_payload = agent_template_payload(wa_cfg)
+                company_default = None
+                if not template_payload and not use_chauwk_account:
+                    from core.mongo_manager import mongo_db
+                    if mongo_db.client is not None:
+                        company_default = await load_company_default(mongo_db.client.get_default_database(), enterprise_id)
+                if not template_payload and not company_default:
+                    logger.warning(f"send_whatsapp called but no WhatsApp template (agent or company default) for agent {ac_.get('agentId')}")
+                    return "No WhatsApp template is set up for this agent, so a WhatsApp message can't be sent."
+                if not use_chauwk_account and not enterprise_id:
+                    return "WhatsApp is not set up for this company yet, so a WhatsApp message can't be sent right now."
 
-                tenant_id = str(ac.get("enterpriseId") or ac.get("enterprise") or "").strip()
+                chosen = template_payload or company_default
+                template_name = chosen.get("templateName")
+                language_code = chosen.get("languageCode") or Config.WHATSAPP_DEFAULT_LANGUAGE
+                param_count = int(chosen.get("bodyParameterCount") or 0)
 
-                # Resolve this agent's single approved template.
-                _tmpl = first_template(ac.get("whatsappTemplate"))
-                if not _tmpl:
-                    logger.info(f"🚫 WhatsApp send blocked: no template configured for agent '{ac.get('agentId')}'.")
-                    return "I'm sorry, no WhatsApp template is set up for this account, so I can't send a message."
-                template_name = _tmpl["name"]
+                fill = {
+                    "customer_name": (customer_name or "").strip()
+                    or ((outbound_record or {}).get("customer_name") or "").strip()
+                    or "there",
+                    "agent_name": ac_.get("name") or ac_.get("agentName") or "",
+                }
+
+                def _fill(text) -> str:
+                    out = str(text or "")
+                    for key, val in fill.items():
+                        out = out.replace("{" + key + "}", str(val))
+                    return out
+
+                # Body values, in priority order:
+                #   1. values the admin saved for the template (agent's or company default)
+                #   2. values Gemini passed in body_parameters
+                #   3. company default fallback: {{1}} = caller's name, {{2}} = agent's name
+                saved = (wa_cfg.get("bodyParams") if template_payload else chosen.get("bodyParams")) or []
+                raw_params = [p for p in saved if str(p or "").strip()]
+                if not raw_params and body_parameters:
+                    raw_params = [str(p) for p in body_parameters if str(p or "").strip()]
+                if not raw_params and not template_payload:
+                    raw_params = ["{customer_name}", "{agent_name}"]
+                if param_count:
+                    raw_params = (raw_params + ["{customer_name}"] * param_count)[:param_count]
+                body_values = [_fill(p) for p in raw_params]
+
+                # Readable copy of what was sent, for the portal's "WhatsApp Message" column.
+                sent_text = str((wa_cfg.get("bodyText") if template_payload else chosen.get("bodyText")) or "")
+                for i, v in enumerate(body_values, start=1):
+                    sent_text = sent_text.replace("{{" + str(i) + "}}", v)
+                sent_text = sent_text.strip() or f"[template: {template_name}]"
 
                 # Idempotency guard: the LLM can re-emit the same tool call during
                 # the tool-recall loop (or as a parallel call), which would send the
@@ -997,7 +1065,7 @@ class ModularSalesBot:
                 import time as _t
                 _sess = self.connections.get(call_id)
                 _recent = _sess.setdefault("_recent_whatsapp", {}) if isinstance(_sess, dict) else {}
-                _dedup_key = ((recipient_phone or "").strip(), template_name, tuple(body_parameters or ()))
+                _dedup_key = ((recipient_phone or "").strip(), template_name, tuple(body_values))
                 _now = _t.time()
                 _last = _recent.get(_dedup_key)
                 if _last is not None and (_now - _last) < 30:
@@ -1008,10 +1076,12 @@ class ModularSalesBot:
                     return f"A WhatsApp message was just sent to {recipient_phone}; not sending it again."
                 _recent[_dedup_key] = _now
 
-                result = await WhatsAppClient.send_template_internal(
-                    customer_phone=recipient_phone,
-                    tenant_id=tenant_id,
-                    body_parameters=body_parameters,
+                result = await send_via_service(
+                    recipient_phone=recipient_phone,
+                    tenant_id=enterprise_id,
+                    body_parameters=body_values,
+                    template=template_payload,
+                    agent_id=ac_.get("_id") or ac_.get("agentId"),
                 )
 
                 # Track the request + outcome in MongoDB: who asked, which template,
@@ -1025,13 +1095,17 @@ class ModularSalesBot:
                             "timestamp": _dt.datetime.utcnow(),
                             "call_id": call_id,
                             "call_phone": session_to_phone,
-                            "agent_name": ac.get("name"),
-                            "agent_id": ac.get("agentId"),
-                            "enterprise_id": tenant_id,
+                            "agent_name": ac_.get("name"),
+                            "agent_id": ac_.get("agentId"),
+                            "enterprise_id": ac_.get("enterpriseId") or ac_.get("enterprise"),
                             "recipient_phone": recipient_phone,
                             "template_name": template_name,
+                            "language_code": language_code,
+                            "whatsapp_account": "chauwk" if use_chauwk_account else "enterprise",
+                            "phone_number_id": (enterprise_account or {}).get("phoneNumberId"),
+                            "message": sent_text,
+                            "template_params": body_values,
                             "body_parameters": body_parameters,
-                            "message": f"[template: {template_name}]",
                             "api_called": result.get("called"),
                             "api_url": result.get("api_url"),
                             "http_status": result.get("status"),
@@ -1398,6 +1472,25 @@ class ModularSalesBot:
             logger.error(f"❌ Failed to configure Gemini parameters: {e}")
             raise
             
+        # WhatsApp is offered to the caller only when access is on AND there is a
+        # template to send: the agent's own, or (company account) the company default.
+        whatsapp_ready = False
+        _ac = agent_config or {}
+        if bool(_ac.get("isWhatsAppAutomationEnabled") or _ac.get("isWhatsAppEnabled")):
+            if ((_ac.get("whatsappTemplate") or {}).get("name") or "").strip():
+                whatsapp_ready = True
+            elif not _ac.get("whatsappUseChauwkAccount"):
+                try:
+                    from core.mongo_manager import mongo_db
+                    from core.whatsapp_service_client import load_company_default
+                    if mongo_db.client is not None:
+                        whatsapp_ready = bool(await load_company_default(
+                            mongo_db.client.get_default_database(),
+                            _ac.get("enterpriseId") or _ac.get("enterprise"),
+                        ))
+                except Exception as _wa_err:
+                    logger.error(f"⚠️ WhatsApp availability check failed for call {call_id}: {_wa_err}")
+
         # 2. Establish session state structure
         existing_ws = self.connections.get(call_id, {}).get("browser_websocket")
         self.connections[call_id] = {
@@ -1410,7 +1503,7 @@ class ModularSalesBot:
             "query_knowledge_base_tool": query_knowledge_base,
             "send_email_tool": send_email,
             "schedule_meeting_tool": schedule_meeting,
-            "send_whatsapp_tool": send_whatsapp,
+            "send_whatsapp_tool": send_whatsapp if whatsapp_ready else None,
             "find_doctors_tool": find_doctors,
             "get_available_slots_tool": get_available_slots,
             "book_appointment_tool": book_appointment,
@@ -1958,7 +2051,7 @@ class ModularSalesBot:
                                 contents=history[-10:] if len(history) > 10 else history,
                                 config=types.GenerateContentConfig(
                                     system_instruction=system_instruction,
-                                    tools=[end_call, query_knowledge_base, send_email, schedule_meeting, send_whatsapp, find_doctors, get_available_slots, book_appointment],
+                                    tools=[t for t in [end_call, query_knowledge_base, send_email, schedule_meeting, send_whatsapp, find_doctors, get_available_slots, book_appointment] if t is not None],
                                     safety_settings=safety_settings
                                 )
                             )
@@ -2023,14 +2116,14 @@ class ModularSalesBot:
                                             raise TriggerToolRecallException()
                                         elif fc.name == "send_whatsapp":
                                             recipient_phone = fc.args.get("recipient_phone", "")
-                                            # The template itself is resolved server-side from the
-                                            # agent's enterprise; we only forward the recipient and
-                                            # the ordered body variable values (if the template needs
-                                            # any). Must match the send_whatsapp() closure signature
-                                            # (recipient_phone, body_parameters) — passing any other
+                                            # The template is chosen in send_whatsapp() (agent's own, else the
+                                            # company default). Forward the recipient, the caller's name and any
+                                            # body values Gemini gave. Must match the send_whatsapp() signature
+                                            # (recipient_phone, customer_name, body_parameters) — any other
                                             # kwarg raises TypeError and silently kills the turn.
                                             ans = await send_whatsapp(
                                                 recipient_phone=recipient_phone,
+                                                customer_name=fc.args.get("customer_name", "") or "",
                                                 body_parameters=fc.args.get("body_parameters"),
                                             )
                                             history.append(
@@ -2371,7 +2464,10 @@ class ModularSalesBot:
                 # even if the agent's default language is Telugu — purely from Unicode script analysis.
                 agent_config = session_state.get("agent_config") or {}
                 agent_default_lang = agent_config.get("language") or Config.SARVAM_LANGUAGE_CODE
-                if not agent_default_lang or "-" not in agent_default_lang:
+                norm_default = normalize_language_code(agent_default_lang)
+                if norm_default:
+                    agent_default_lang = norm_default
+                elif not agent_default_lang or "-" not in agent_default_lang:
                     agent_default_lang = f"{agent_default_lang}-IN" if agent_default_lang else "en-IN"
                 
                 # Build the allowed languages list from agent config (same logic as system prompt)
@@ -2379,7 +2475,11 @@ class ModularSalesBot:
                 if isinstance(raw_allowed, str):
                     raw_allowed = [l.strip() for l in raw_allowed.split(",") if l.strip()]
                 # Normalize each allowed lang to XX-IN format for consistent comparison
-                def _norm(l): return l if "-" in l else f"{l}-IN"
+                def _norm(l):
+                    nl = normalize_language_code(l)
+                    if nl:
+                        return nl
+                    return l if "-" in l else f"{l}-IN"
                 allowed_lang_codes = set(_norm(l) for l in raw_allowed if l)
                 if not allowed_lang_codes:
                     allowed_lang_codes = {agent_default_lang}

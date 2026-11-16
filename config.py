@@ -104,13 +104,21 @@ class Config:
     # Leave WHATSAPP_API_URL blank to run the WhatsApp tool in mock mode.
     WHATSAPP_API_URL = os.getenv('WHATSAPP_API_URL', '')
     INTERNAL_API_KEY = os.getenv('INTERNAL_API_KEY', '')
-    WHATSAPP_API_TOKEN = os.getenv('WHATSAPP_API_TOKEN', '')  # legacy; unused by the x-api-key endpoint
+    WHATSAPP_API_TOKEN = os.getenv('WHATSAPP_API_TOKEN', '')  # legacy; fallback auth only when INTERNAL_API_KEY is blank
+    # Chauwk WhatsApp service (WhatsappAutomation) base URL, e.g. https://whatsapp.chauwk.com.
+    # Voice agents send through its /api/internal/voice-agent/send-whatsapp route.
+    # Auth: INTERNAL_API_KEY (x-api-key), else WHATSAPP_API_TOKEN. Blank = derived from WHATSAPP_API_URL.
+    WHATSAPP_SERVICE_URL = os.getenv('WHATSAPP_SERVICE_URL', '')
     WHATSAPP_DEFAULT_TEMPLATE = os.getenv('WHATSAPP_DEFAULT_TEMPLATE', 'hello_world')
     WHATSAPP_DEFAULT_LANGUAGE = os.getenv('WHATSAPP_DEFAULT_LANGUAGE', 'en_US')
     # When set, GET /api/v1/whatsapp/logs without an agent_id / enterprise_id
     # filter (i.e. every enterprise's logs) requires header x-admin-key with this
     # value. Blank = no check (previous behaviour).
     WHATSAPP_LOGS_ADMIN_KEY = os.getenv('WHATSAPP_LOGS_ADMIN_KEY', '')
+    # Enterprises' own WhatsApp accounts (Meta Embedded Signup): their tokens are
+    # stored encrypted by chauwk-api with this key - must be the SAME value there.
+    WHATSAPP_TOKEN_ENC_KEY = os.getenv('WHATSAPP_TOKEN_ENC_KEY', '')
+    WHATSAPP_GRAPH_VERSION = os.getenv('WHATSAPP_GRAPH_VERSION', 'v26.0')
 
     # ===== DOCTOR APPOINTMENTS API (hospital voice-agent booking) =====
     # Enterprises with enterprise.healthcareAccess == true can book doctor

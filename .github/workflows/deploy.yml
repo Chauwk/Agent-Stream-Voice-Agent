@@ -85,6 +85,7 @@ jobs:
           INTERNAL_API_KEY: ${{ secrets.INTERNAL_API_KEY }}
           DOCTOR_APPT_API_URL: ${{ secrets.DOCTOR_APPT_API_URL }}
           DOCTOR_APPT_AGENT_SECRET: ${{ secrets.DOCTOR_APPT_AGENT_SECRET }}
+          WHATSAPP_TOKEN_ENC_KEY: ${{ secrets.WHATSAPP_TOKEN_ENC_KEY }}
         run: |
           cp /home/ubuntu/Agent-Stream-Voice-Agent/.env .env
           # Overlay repo secrets that aren't yet on the persistent server .env
@@ -93,7 +94,7 @@ jobs:
           # WHATSAPP_API_URL/TOKEN for the send_whatsapp tool,
           # DOCTOR_APPT_API_URL/SECRET for the book_appointment tool).
           # Idempotent: replaces the line if present, appends if not.
-          for VAR in GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET OPENAI_MODEL WHATSAPP_API_URL WHATSAPP_API_TOKEN WHATSAPP_DEFAULT_TEMPLATE WHATSAPP_LOGS_ADMIN_KEY INTERNAL_API_KEY DOCTOR_APPT_API_URL DOCTOR_APPT_AGENT_SECRET; do
+          for VAR in GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET OPENAI_MODEL WHATSAPP_API_URL WHATSAPP_API_TOKEN WHATSAPP_DEFAULT_TEMPLATE WHATSAPP_LOGS_ADMIN_KEY INTERNAL_API_KEY DOCTOR_APPT_API_URL DOCTOR_APPT_AGENT_SECRET WHATSAPP_TOKEN_ENC_KEY; do
             VAL="${!VAR}"
             if [ -n "$VAL" ]; then
               if grep -q "^${VAR}=" .env; then

@@ -149,3 +149,5 @@ scratch/
 metadata.db
 *.docx
 *.pdf
+# local credential backups - never commit
+scripts/backup_email_creds_*.json

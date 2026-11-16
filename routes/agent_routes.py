@@ -18,6 +18,12 @@ from bson import ObjectId
 
 from core.mongo_manager import mongo_db
 from core.rag_manager import RAGManager
+from core.agent_resolver import (
+    SUPPORTED_LANGUAGES,
+    SUPPORTED_LANGUAGE_CODES,
+    DEFAULT_LANGUAGE_CODE,
+    normalize_language_code
+)
 
 logger = logging.getLogger(__name__)
 rag_manager = RAGManager()
@@ -46,16 +52,21 @@ def extract_text_from_file(filename: str, body: bytes) -> str:
         logger.error(f"Error extracting text from {filename}: {e}")
     return text
 
-def bson_safe(obj):
-    """Recursively convert BSON/MongoDB types to JSON-serializable Python types."""
+def bson_safe(obj, naive_tz="+05:30"):
+    """Recursively convert BSON/MongoDB types to JSON-serializable Python types.
+
+    naive_tz labels naive datetimes: call logs store IST wall-clock time ("+05:30",
+    the default), while agent documents store real UTC (createdAt/updatedAt written
+    by the Node backend) - pass naive_tz="+00:00" for those.
+    """
     if isinstance(obj, dict):
-        return {k: bson_safe(v) for k, v in obj.items()}
+        return {k: bson_safe(v, naive_tz) for k, v in obj.items()}
     elif isinstance(obj, list):
-        return [bson_safe(i) for i in obj]
+        return [bson_safe(i, naive_tz) for i in obj]
     elif isinstance(obj, ObjectId):
         return str(obj)
     elif isinstance(obj, datetime.datetime):
-        return obj.strftime('%Y-%m-%dT%H:%M:%S.%f') + "+05:30" if obj.tzinfo is None else obj.isoformat()
+        return obj.strftime('%Y-%m-%dT%H:%M:%S.%f') + naive_tz if obj.tzinfo is None else obj.isoformat()
     elif isinstance(obj, bytes):
         return obj.decode("utf-8", errors="replace")
     else:
@@ -67,6 +78,75 @@ def bson_safe(obj):
         except ImportError:
             pass
         return obj
+
+def validate_and_convert_agent_languages(
+    raw_lang: Any,
+    raw_langs: Any,
+    is_create: bool = True
+) -> tuple[Optional[str], Optional[List[str]]]:
+    """Validates language and languages against the supported list.
+    
+    Accepts codes (e.g. 'en-IN') or display names (e.g. 'English (Indian)', 'Telugu (తెలుగు)', 'en')
+    and converts them to canonical codes. Rejects unsupported languages with HTTP 400.
+    """
+    norm_primary: Optional[str] = None
+    if raw_lang is not None:
+        if isinstance(raw_lang, list):
+            candidates_primary = raw_lang
+        else:
+            candidates_primary = [raw_lang]
+        for item in candidates_primary:
+            s_item = str(item).strip() if item is not None else ""
+            if s_item:
+                norm = normalize_language_code(s_item)
+                if not norm:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail={
+                            "success": False,
+                            "message": f"Unsupported language '{s_item}'. Supported language codes are: {', '.join(sorted(SUPPORTED_LANGUAGE_CODES))}"
+                        }
+                    )
+                if norm_primary is None:
+                    norm_primary = norm
+
+    norm_langs: List[str] = []
+    if raw_langs is not None:
+        if isinstance(raw_langs, list):
+            candidates_langs = raw_langs
+        elif isinstance(raw_langs, str):
+            candidates_langs = raw_langs.split(",")
+        else:
+            candidates_langs = [raw_langs]
+        for item in candidates_langs:
+            s_item = str(item).strip() if item is not None else ""
+            if s_item:
+                norm = normalize_language_code(s_item)
+                if not norm:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail={
+                            "success": False,
+                            "message": f"Unsupported language '{s_item}'. Supported language codes are: {', '.join(sorted(SUPPORTED_LANGUAGE_CODES))}"
+                        }
+                    )
+                if norm not in norm_langs:
+                    norm_langs.append(norm)
+
+    if norm_primary:
+        if norm_primary in norm_langs:
+            norm_langs.remove(norm_primary)
+        norm_langs.insert(0, norm_primary)
+        primary = norm_primary
+    elif norm_langs:
+        primary = norm_langs[0]
+    elif is_create:
+        primary = DEFAULT_LANGUAGE_CODE
+        norm_langs = [DEFAULT_LANGUAGE_CODE]
+    else:
+        return None, None
+
+    return primary, norm_langs
 
 router = APIRouter(
     prefix="/api/exotel-sip/agents",
@@ -310,31 +390,12 @@ async def create_agent(
     validate_enterprise(x_enterprise_id)
     enterprise_id = x_enterprise_id
         
-    # 2. Resolve language (primary string) and languages (list of supported language codes)
-    raw_lang = payload.language
-    raw_langs = payload.languages
-    
-    primary_language = "en-IN"
-    if isinstance(raw_lang, str) and raw_lang.strip():
-        primary_language = raw_lang.strip()
-    elif isinstance(raw_lang, list) and raw_lang:
-        primary_language = str(raw_lang[0]).strip()
-    elif isinstance(raw_langs, list) and raw_langs:
-        primary_language = str(raw_langs[0]).strip()
-    elif isinstance(raw_langs, str) and raw_langs.strip():
-        primary_language = raw_langs.split(",")[0].strip()
-        
-    resolved_languages = [primary_language]
-    if isinstance(raw_langs, list):
-        for l in raw_langs:
-            s_l = str(l).strip()
-            if s_l and s_l not in resolved_languages:
-                resolved_languages.append(s_l)
-    elif isinstance(raw_langs, str) and raw_langs.strip():
-        for l in raw_langs.split(","):
-            s_l = l.strip()
-            if s_l and s_l not in resolved_languages:
-                resolved_languages.append(s_l)
+    # 2. Resolve and validate language (primary string) and languages (list of supported language codes)
+    primary_language, resolved_languages = validate_and_convert_agent_languages(
+        raw_lang=payload.language,
+        raw_langs=payload.languages,
+        is_create=True
+    )
 
     # 3. Duplicate check: reject if an agent with the same name already exists for this enterprise
     if mongo_db.client is not None:
@@ -524,7 +585,7 @@ async def set_agent_mode(
             "enterprise_id": ent_id,
             "agent_id": payload.agent_id,
             "voice_bot_mode": mode_val,
-            "data": bson_safe(dict(updated_agent))
+            "data": bson_safe(dict(updated_agent), naive_tz="+00:00")
         }
     except Exception as e:
         logger.error(f"Error updating agent mode: {e}")
@@ -587,7 +648,7 @@ async def admin_set_agent_mode(id: str, payload: AdminSetAgentModeRequest):
             "message": f"Successfully updated agent '{id}' voice_bot_mode to '{mode_val}'.",
             "agent_id": id,
             "voice_bot_mode": mode_val,
-            "data": bson_safe(dict(updated_agent))
+            "data": bson_safe(dict(updated_agent), naive_tz="+00:00")
         }
     except HTTPException:
         raise
@@ -662,7 +723,7 @@ async def assign_virtual_number(payload: AssignVirtualNumberRequest):
                 detail={"success": False, "message": "Agent not found for the specified enterprise and ID."}
             )
         
-        safe_agent = bson_safe(dict(updated_agent))
+        safe_agent = bson_safe(dict(updated_agent), naive_tz="+00:00")
         return {
             "success": True,
             "message": f"Virtual number {payload.virtual_number} assigned successfully.",
@@ -770,7 +831,7 @@ async def add_voice_id_to_agent(payload: AddVoiceIdRequest):
             return {
                 "success": True,
                 "message": f"voice id \"{payload.voice_id}\" added successfully to agent \"{agent_name}\" successfully",
-                "data": bson_safe(dict(res))
+                "data": bson_safe(dict(res), naive_tz="+00:00")
             }
         else:
             return {
@@ -863,19 +924,7 @@ async def get_supported_voices_and_languages():
             {"id": "karun", "gender": "male", "model": "bulbul:v2", "description": "Legacy Indian Male Voice"},
             {"id": "hitesh", "gender": "male", "model": "bulbul:v2", "description": "Legacy Indian Male Voice"}
         ],
-        "languages": [
-            {"code": "en-IN", "name": "English (Indian)"},
-            {"code": "hi-IN", "name": "Hindi (हिन्दी)"},
-            {"code": "te-IN", "name": "Telugu (తెలుగు)"},
-            {"code": "ta-IN", "name": "Tamil (தமிழ்)"},
-            {"code": "kn-IN", "name": "Kannada (ಕನ್ನಡ)"},
-            {"code": "ml-IN", "name": "Malayalam (മലയാളం)"},
-            {"code": "mr-IN", "name": "Marathi (मराठी)"},
-            {"code": "bn-IN", "name": "Bengali (বাংলা)"},
-            {"code": "gu-IN", "name": "Gujarati (ગુજરાતી)"},
-            {"code": "pa-IN", "name": "Punjabi (ਪੰਜਾਬੀ)"},
-            {"code": "od-IN", "name": "Odia (ଓଡ଼ିଆ)"}
-        ]
+        "languages": SUPPORTED_LANGUAGES
     }
 
 @router.get(
@@ -918,7 +967,7 @@ async def list_agents(
                     if doc.get("type") == "eleven": continue
                     doc_id = str(doc["_id"])
                     if doc_id not in agents_map:
-                        safe_doc = bson_safe(dict(doc))
+                        safe_doc = bson_safe(dict(doc), naive_tz="+00:00")
                         safe_doc["_id"] = doc_id
                         agents_map[doc_id] = safe_doc
             except Exception as ex:
@@ -1028,7 +1077,7 @@ async def list_all_agents_admin():
         agents_list = []
         async for doc in cursor:
             # bson_safe converts ObjectId, datetime, Decimal128, bytes → plain Python types
-            safe_doc = bson_safe(dict(doc))
+            safe_doc = bson_safe(dict(doc), naive_tz="+00:00")
             # Normalize: expose company_id as enterprise if enterprise field is missing
             if not safe_doc.get("enterprise") and safe_doc.get("company_id"):
                 safe_doc["enterprise"] = safe_doc["company_id"]
@@ -1229,7 +1278,7 @@ async def get_agent_details(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"success": False, "message": "Agent not found"}
         )
-    safe_agent = bson_safe(dict(agent))
+    safe_agent = bson_safe(dict(agent), naive_tz="+00:00")
     return {
         "success": True,
         "data": safe_agent
@@ -1310,36 +1359,17 @@ async def update_agent(
 
     # Handle language / languages updates if explicitly sent
     if "languages" in raw_dict or "language" in raw_dict:
-        raw_lang = raw_dict.get("language")
-        raw_langs = raw_dict.get("languages")
-        
-        primary_lang = None
-        if isinstance(raw_lang, str) and raw_lang.strip():
-            primary_lang = raw_lang.strip()
-        elif isinstance(raw_lang, list) and raw_lang:
-            primary_lang = str(raw_lang[0]).strip()
-        elif isinstance(raw_langs, list) and raw_langs:
-            primary_lang = str(raw_langs[0]).strip()
-        elif isinstance(raw_langs, str) and raw_langs.strip():
-            primary_lang = raw_langs.split(",")[0].strip()
-            
-        if primary_lang:
+        primary_lang, resolved_languages = validate_and_convert_agent_languages(
+            raw_lang=raw_dict.get("language"),
+            raw_langs=raw_dict.get("languages"),
+            is_create=False
+        )
+        if primary_lang and resolved_languages:
             update_data["language"] = primary_lang
-            resolved_languages = [primary_lang]
-            if isinstance(raw_langs, list):
-                for l in raw_langs:
-                    s_l = str(l).strip()
-                    if s_l and s_l not in resolved_languages:
-                        resolved_languages.append(s_l)
-            elif isinstance(raw_langs, str) and raw_langs.strip():
-                for l in raw_langs.split(","):
-                    s_l = l.strip()
-                    if s_l and s_l not in resolved_languages:
-                        resolved_languages.append(s_l)
             update_data["languages"] = resolved_languages
 
     if not update_data:
-        safe_agent = bson_safe(dict(agent))
+        safe_agent = bson_safe(dict(agent), naive_tz="+00:00")
         return {
             "success": True,
             "message": "No fields to update",
@@ -1366,7 +1396,7 @@ async def update_agent(
             logger.error(f"Failed to update agent in MongoDB: {e}")
             agent.update(update_data)
 
-    safe_agent = bson_safe(dict(agent))
+    safe_agent = bson_safe(dict(agent), naive_tz="+00:00")
     return {
         "success": True,
         "message": "Agent updated successfully",
