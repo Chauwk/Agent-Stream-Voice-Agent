@@ -71,3 +71,98 @@ def format_doctors_for_agent(doctors: list) -> str:
 def build_appointment_guidance() -> str:
     """Full block appended to the system prompt for hospital agents."""
     return f"{_HEADER}{DEFAULT_APPOINTMENT_INSTRUCTIONS}\n"
+
+
+# --------------------------------------------------------------------------- #
+# Read-only description for the super admin "Healthcare Prompt" page
+# (GET /api/v1/healthcare/prompt). Built from the same constants/functions the
+# calls use, so the page always shows exactly what the agent gets.
+# --------------------------------------------------------------------------- #
+TOOL_SPECS = [
+    {
+        "name": "find_doctors",
+        "when": "First, whenever a caller wants to book or asks about a doctor, or asks where a doctor "
+                "sits / which location a doctor is at.",
+        "args": [{"name": "specialization", "required": False,
+                  "meaning": "Optional specialization/department filter, e.g. Cardiology."}],
+        "returns": "Each doctor's name, specialization, real doctor_id and Locations (default location, "
+                   "weekly session locations with days and times, upcoming specific-date locations).",
+    },
+    {
+        "name": "get_available_slots",
+        "when": "After the caller has chosen a doctor and given a date.",
+        "args": [
+            {"name": "doctor_id", "required": True, "meaning": "The doctor_id returned by find_doctors."},
+            {"name": "date", "required": True,
+             "meaning": "YYYY-MM-DD, or the caller's words (today, tomorrow, Monday, 20 November) - converted by code."},
+        ],
+        "returns": "Open times grouped by the location of each session; past dates are refused.",
+    },
+    {
+        "name": "book_appointment",
+        "when": "Once the caller picked an offered time and gave their name and phone number. Called once.",
+        "args": [
+            {"name": "doctor_id", "required": True, "meaning": "The chosen doctor's id."},
+            {"name": "slot_start", "required": True,
+             "meaning": "The offered slot_start, or the time itself (e.g. 7:30 PM) for the selected date."},
+            {"name": "patient_name", "required": True, "meaning": "The caller's full name."},
+            {"name": "patient_phone", "required": True, "meaning": "The caller's phone number."},
+        ],
+        "returns": "The confirmation (with date, time and location), or BOOKING FAILED - NOT booked.",
+    },
+]
+
+PROMPT_ORDER = [
+    "1. You are {agent name}, a customer support agent + the agent's own System Instructions (from the portal)",
+    "2. WhatsApp template block (only if WhatsApp is enabled for the agent)",
+    "3. Doctor Appointment Booking block (only if the enterprise has Healthcare access) - shown below",
+    "4. Tone + general guardrails + language rules (same for every agent)",
+    "5. Appointment context - rebuilt before EVERY Gemini turn (today's date, doctors with real ids, "
+    "selected doctor/date, offered times, bookings made) - shown below",
+]
+
+
+class _NoClient:
+    """Placeholder backend client: the description never calls the backend."""
+
+
+def describe_healthcare_prompt(now=None) -> dict:
+    """Everything the agent is given for doctor appointments, as display-ready sections."""
+    import datetime as dt
+    from core.appointment_tools import AppointmentToolkit, today_in
+
+    now = now or dt.datetime.now(dt.timezone.utc)
+    start = AppointmentToolkit(enterprise_id="", healthcare_access=True, log_sink=None,
+                               client=_NoClient, now_fn=lambda: now)
+    today = today_in(start.tz_name, now)
+    next_week = (today + dt.timedelta(days=7)).isoformat()
+    sample = AppointmentToolkit(
+        enterprise_id="", healthcare_access=True, log_sink=None, client=_NoClient, now_fn=lambda: now,
+        state={
+            "doctors": [{"id": "<doctor_id from find_doctors>", "name": "Example Doctor", "specialization": "Diagnostics"}],
+            "selected_doctor_id": "<doctor_id from find_doctors>",
+            "selected_doctor_name": "Example Doctor",
+            "selected_date": next_week,
+            "slots": {f"<doctor_id from find_doctors>|{next_week}": [
+                {"iso": "", "label": "10:00 AM", "place": "MG Road, Bangalore"},
+                {"iso": "", "label": "06:00 PM", "place": "Madhapur, Hyderabad"},
+            ]},
+            "bookings": {},
+        },
+    )
+    return {
+        "generatedAt": now.isoformat(),
+        "timezone": start.tz_name,
+        "source": "Agent-Stream-Voice-Agent: core/appointment_prompt.py + core/appointment_tools.py",
+        "appliesTo": "Exotel phone calls and Website Chat of agents whose enterprise has Healthcare access",
+        "editable": False,
+        "sections": [
+            {"key": "order", "title": "How the full prompt is put together", "text": "\n".join(PROMPT_ORDER)},
+            {"key": "booking", "title": "Doctor Appointment Booking block", "text": build_appointment_guidance().strip()},
+            {"key": "context_start", "title": "Appointment context - at the start of a call (live, today's date)",
+             "text": start.state_prompt().strip()},
+            {"key": "context_example", "title": "Appointment context - example after a doctor and date are chosen",
+             "text": sample.state_prompt().strip()},
+        ],
+        "tools": TOOL_SPECS,
+    }

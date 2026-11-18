@@ -469,6 +469,18 @@ def _chat_appt_state(agent_id: str, session_id: str) -> dict:
     return entry["state"]
 
 
+@app.get("/api/v1/healthcare/prompt", include_in_schema=False)
+async def healthcare_prompt_endpoint():
+    """Read-only: the doctor-appointment prompt + tools exactly as the code builds them
+    (shown on the super admin "Healthcare Prompt" page). Contains no secrets."""
+    from core.appointment_prompt import describe_healthcare_prompt
+    try:
+        return JSONResponse({"success": True, "data": describe_healthcare_prompt()})
+    except Exception as e:
+        logger.error(f"❌ Failed to build healthcare prompt description: {e}", exc_info=True)
+        return JSONResponse({"success": False, "error": "Could not load the healthcare prompt."}, status_code=500)
+
+
 @app.post("/api/v1/chat/text", include_in_schema=False)
 async def browser_chat_text_endpoint(request: Request):
     """
