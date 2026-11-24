@@ -213,6 +213,8 @@ async def get_crm_agent_leads(
                     "phone": phone,
                     "email": email,
                     "summary": summary,
+                    # call recording link, when one was saved for this call ("" = none)
+                    "recordingUrl": doc.get("recordingUrl") or doc.get("recording_url") or doc.get("RecordingUrl") or "",
                     "meetingConsent": bool(meeting_consent),
                     "businessInterest": business_interest,
                     "status": status_str,
