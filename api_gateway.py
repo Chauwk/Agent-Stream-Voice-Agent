@@ -68,7 +68,18 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.error(f"❌ [Lifespan] Failed to start/schedule SIP Server: {e}")
             
+    # Auto-dialer: redials unanswered calls of auto-redial campaigns
+    auto_dialer_task = None
+    try:
+        from core import auto_dialer
+        auto_dialer_task = asyncio.create_task(auto_dialer.run_forever())
+    except Exception as e:
+        logger.error(f"❌ [Lifespan] Failed to start auto-dialer: {e}")
+
     yield
+
+    if auto_dialer_task and not auto_dialer_task.done():
+        auto_dialer_task.cancel()
     
     # Shutdown logic
     if Config.USE_SIP_TRUNK:

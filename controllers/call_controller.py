@@ -215,6 +215,8 @@ async def initiate_outbound_call(
             "agent_id": agent_id,
             "campaign_id": campaign_id,
             "status": "initiated",
+            "calls": [{"phone_number": p, "call_sid": sid} for p, sid in initiated_sids],
+            "failed_numbers": failed_numbers,
             "message": f"Successfully initiated {len(initiated_sids)} outbound call(s) for customer '{customer_name}' under campaign '{campaign_id}'."
         }
         
@@ -284,6 +286,13 @@ async def fetch_call_status(call_sid: str) -> Dict[str, Any]:
                 logger.info(f"💾 Updated outbound call status in MongoDB via fetch query for SID: {call_sid}")
         except Exception as db_err:
             logger.error(f"⚠️ Failed to update outbound call status in MongoDB via fetch: {db_err}")
+
+        # Auto-redial campaigns: report the result (ignored for normal calls)
+        try:
+            from core import auto_dialer
+            await auto_dialer.on_call_outcome(call_sid, status_info.get("Status"), status_info.get("Duration"))
+        except Exception as ad_err:
+            logger.error(f"⚠️ [AutoDialer] status hook failed: {ad_err}")
         
         return {
             "success": True,
@@ -352,6 +361,15 @@ async def process_telephony_webhook(webhook_payload: Dict[str, Any]) -> Dict[str
             logger.info(f"💾 Updated outbound call status in MongoDB for SID: {call_sid}")
     except Exception as db_err:
         logger.error(f"⚠️ Failed to update outbound call status in MongoDB: {db_err}")
+
+    # Auto-redial campaigns: report the result (ignored for normal calls)
+    try:
+        from core import auto_dialer
+        await auto_dialer.on_call_outcome(
+            call_sid, auto_dialer.outcome_from_payload(webhook_payload, event_type), duration_value
+        )
+    except Exception as ad_err:
+        logger.error(f"⚠️ [AutoDialer] webhook hook failed: {ad_err}")
             
     return {
         "success": True,

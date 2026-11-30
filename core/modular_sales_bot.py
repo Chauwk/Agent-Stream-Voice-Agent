@@ -1170,6 +1170,27 @@ class ModularSalesBot:
                 """
                 return await _appt_toolkit().book_appointment(doctor_id, slot_start, patient_name, patient_phone)
 
+            # ===== Auto-redial campaigns: "call me later" =====
+            # Offered only on calls of campaigns started with auto-redial (see core/auto_dialer.py).
+            async def schedule_callback(callback_date: str, callback_time: str, note: str = "") -> str:
+                """Schedule a call back at the time the customer asked for.
+
+                Use when the customer is busy or asks to be called later, after they have told you
+                a day and time. Calls are only allowed between 10 AM and 7 PM India time.
+
+                Args:
+                    callback_date: The day in YYYY-MM-DD format.
+                    callback_time: The time in HH:MM 24-hour format, for example 17:00.
+                    note: Optional short reason, for example "busy in a meeting".
+                """
+                from core import auto_dialer
+                sid = (self.connections.get(call_id) or {}).get("outbound_call_sid")
+                try:
+                    return await auto_dialer.request_callback(sid, callback_date, callback_time, note)
+                except Exception as cb_err:
+                    logger.error(f"⚠️ schedule_callback failed for call {call_id}: {cb_err}")
+                    return auto_dialer.NO_CALLBACK_HERE
+
             agent_name = agent_config.get("name", Config.SALES_BOT_NAME) if agent_config else Config.SALES_BOT_NAME
             agent_instructions = agent_config.get("instructions", "") if agent_config else ""
             
@@ -1378,6 +1399,18 @@ class ModularSalesBot:
                 except Exception as _wa_err:
                     logger.error(f"⚠️ WhatsApp availability check failed for call {call_id}: {_wa_err}")
 
+        # Auto-redial campaign call: the AI may book a callback ("call me later").
+        callback_ready = False
+        if outbound_record and outbound_record.get("call_sid"):
+            try:
+                from core import auto_dialer
+                callback_ready = await auto_dialer.is_auto_dialer_call(outbound_record.get("call_sid"))
+                if callback_ready:
+                    system_instruction += auto_dialer.callback_guidance()
+                    logger.info(f"📞 Callback tool enabled for auto-redial call {call_id}.")
+            except Exception as _cb_err:
+                logger.error(f"⚠️ Auto-redial callback check failed for call {call_id}: {_cb_err}")
+
         # 2. Establish session state structure
         existing_ws = self.connections.get(call_id, {}).get("browser_websocket")
         self.connections[call_id] = {
@@ -1394,6 +1427,7 @@ class ModularSalesBot:
             "find_doctors_tool": find_doctors,
             "get_available_slots_tool": get_available_slots,
             "book_appointment_tool": book_appointment,
+            "schedule_callback_tool": schedule_callback if callback_ready else None,
             "healthcare_access": healthcare_access,
             "appt_enterprise_id": appt_enterprise_id,
             "appt_toolkit": appt_toolkit,
@@ -1846,6 +1880,7 @@ class ModularSalesBot:
         find_doctors = session_state.get("find_doctors_tool")
         get_available_slots = session_state.get("get_available_slots_tool")
         book_appointment = session_state.get("book_appointment_tool")
+        schedule_callback = session_state.get("schedule_callback_tool")
         llm_queue = session_state["llm_queue"]
         tts_queue = session_state["tts_queue"]
         
@@ -1945,7 +1980,7 @@ class ModularSalesBot:
                                         session_state["appt_toolkit"].state_prompt()
                                         if session_state.get("appt_toolkit") else ""
                                     ),
-                                    tools=[t for t in [end_call, query_knowledge_base, send_email, schedule_meeting, send_whatsapp, find_doctors, get_available_slots, book_appointment] if t is not None],
+                                    tools=[t for t in [end_call, query_knowledge_base, send_email, schedule_meeting, send_whatsapp, find_doctors, get_available_slots, book_appointment, schedule_callback] if t is not None],
                                     safety_settings=safety_settings
                                 )
                             )
@@ -2092,6 +2127,31 @@ class ModularSalesBot:
                                                 slot_start=fc.args.get("slot_start", ""),
                                                 patient_name=fc.args.get("patient_name", ""),
                                                 patient_phone=fc.args.get("patient_phone", ""),
+                                            )
+                                            history.append(
+                                                types.Content(
+                                                    role="model",
+                                                    parts=[types.Part.from_function_call(
+                                                        name=fc.name,
+                                                        args=fc.args
+                                                    )]
+                                                )
+                                            )
+                                            history.append(
+                                                types.Content(
+                                                    role="user",
+                                                    parts=[types.Part.from_function_response(
+                                                        name=fc.name,
+                                                        response={"result": ans}
+                                                    )]
+                                                )
+                                            )
+                                            raise TriggerToolRecallException()
+                                        elif fc.name == "schedule_callback" and schedule_callback is not None:
+                                            ans = await schedule_callback(
+                                                callback_date=str(fc.args.get("callback_date", "")),
+                                                callback_time=str(fc.args.get("callback_time", "")),
+                                                note=str(fc.args.get("note", "") or ""),
                                             )
                                             history.append(
                                                 types.Content(

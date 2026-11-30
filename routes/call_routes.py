@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Depends, status, Query, Header, Up
 from pydantic import BaseModel, Field
 from typing import Dict, Any, Optional, Union, List
 from controllers import call_controller
+from core.auto_dialer import clean_phone_cell
 
 router = APIRouter(
     prefix="/api/v1/calls",
@@ -58,6 +59,16 @@ class OutboundCallRequest(BaseModel):
         None,
         example={"source": "HubSpot"},
         description="Arbitrary dictionary context to trace conversation history and CRM updates."
+    )
+
+    auto_redial: Optional[bool] = Field(
+        False,
+        description="Auto-dialer: redial unanswered numbers (max 4 attempts, 10 AM-7 PM IST). Off by default."
+    )
+    retry_interval_minutes: Optional[int] = Field(
+        None,
+        example=180,
+        description="Auto-dialer: minutes between attempts (2-1440 while testing, default 180)."
     )
 
 class WebhookCallbackPayload(BaseModel):
@@ -140,6 +151,16 @@ async def trigger_call(payload: OutboundCallRequest):
             detail="Target phone number must be provided in 'phone_number'."
         )
 
+    if payload.auto_redial:
+        from core import auto_dialer
+        if not auto_dialer.in_window(auto_dialer._now()):
+            # Auto-redial campaign started outside calling hours: wait for the next allowed time
+            return await _queue_auto_redial(
+                [p.strip() for p in str(target_phones).split(",") if p.strip()],
+                payload.customer_name, payload.enterprise_id, payload.agent_id, payload.campaign_id,
+                payload.campaign_name, payload.retry_interval_minutes, payload.context,
+            )
+
     result = await call_controller.initiate_outbound_call(
         phone_number=target_phones,
         customer_name=payload.customer_name,
@@ -149,6 +170,11 @@ async def trigger_call(payload: OutboundCallRequest):
         campaign_name=payload.campaign_name,
         context=payload.context
     )
+
+    if payload.auto_redial:
+        await _register_auto_redial(
+            result, payload.customer_name, payload.campaign_name, payload.retry_interval_minutes, payload.context
+        )
     
     if not result.get("success"):
         raise HTTPException(
@@ -157,6 +183,60 @@ async def trigger_call(payload: OutboundCallRequest):
         )
         
     return result
+
+
+def _auto_redial_ids(enterprise_id, agent_id, campaign_id):
+    """Same defaults as call_controller.initiate_outbound_call."""
+    ent = (enterprise_id or "").strip() or "ent_default"
+    ag = (agent_id or "").strip() or "default"
+    cmp = (str(campaign_id).strip() if campaign_id else "") or         f"cmp_{datetime.now().strftime('%Y%m%d')}_{uuid.uuid4().hex[:8]}"
+    return ent, ag, cmp
+
+
+async def _queue_auto_redial(phones, customer_name, enterprise_id, agent_id, campaign_id, campaign_name,
+                             retry_interval_minutes, context):
+    """Auto-redial campaign started outside 10 AM - 7 PM: nobody is called now; the first calls
+    start at the next allowed time."""
+    from core import auto_dialer
+    ent, ag, cmp = _auto_redial_ids(enterprise_id, agent_id, campaign_id)
+    await auto_dialer.register_campaign(cmp, ent, ag, (campaign_name or "").strip() or None, retry_interval_minutes)
+    queued = 0
+    for ph in phones:
+        if await auto_dialer.queue_first_call(cmp, ent, ag, (campaign_name or "").strip() or None, ph,
+                                              customer_name, context):
+            queued += 1
+    start_at = auto_dialer.speak_time(auto_dialer.into_window(auto_dialer._now()))
+    return {
+        "success": True,
+        "campaign_id": cmp,
+        "enterprise_id": ent,
+        "agent_id": ag,
+        "status": "queued",
+        "message": f"Outside calling hours (10 AM - 7 PM). {queued} call(s) will start on {start_at}.",
+    }
+
+
+async def _register_auto_redial(result, customer_name, campaign_name, retry_interval_minutes, context,
+                                phone_numbers=None):
+    """Auto-dialer: remember the first attempt of each number so unanswered ones are redialed."""
+    try:
+        from core import auto_dialer
+        cmp_id = result.get("campaign_id")
+        if not cmp_id:
+            return
+        ent, ag = result.get("enterprise_id"), result.get("agent_id")
+        await auto_dialer.register_campaign(cmp_id, ent, ag, campaign_name, retry_interval_minutes)
+        for c in result.get("calls") or []:
+            await auto_dialer.register_first_call(cmp_id, ent, ag, campaign_name, c["phone_number"],
+                                                  customer_name, context, c["call_sid"])
+        failed = result.get("failed_numbers")
+        if failed is None and not result.get("success"):
+            failed = phone_numbers or []
+        for ph in failed or []:
+            await auto_dialer.register_first_call(cmp_id, ent, ag, campaign_name, ph, customer_name,
+                                                  context, None, result.get("error"))
+    except Exception as e:
+        logger.error(f"⚠️ [AutoDialer] register failed: {e}")
 
 @router.get(
     "/status/{call_sid}",
@@ -386,7 +466,9 @@ async def trigger_bulk_calls(
     enterprise_id: Optional[str] = Query(None, description="Enterprise ID for verification on behalf of enterprise admin"),
     agent_id: Optional[str] = Query(None, description="Agent ID for AI configuration"),
     campaign_id: Optional[str] = Query(None, description="Campaign ID (Auto-generated if omitted)"),
-    campaign_name: Optional[str] = Query(None, description="Human-readable campaign name, persisted and returned in campaign listings")
+    campaign_name: Optional[str] = Query(None, description="Human-readable campaign name, persisted and returned in campaign listings"),
+    auto_redial: bool = Query(False, description="Auto-dialer: redial unanswered numbers (max 4 attempts, 10 AM-7 PM IST)"),
+    retry_interval_minutes: Optional[int] = Query(None, description="Auto-dialer: minutes between attempts (2-1440 while testing, default 180)")
 ):
     filename = file.filename.lower()
     if not (filename.endswith('.csv') or filename.endswith('.xlsx')):
@@ -445,7 +527,7 @@ async def trigger_bulk_calls(
 
                 if phone:
                     contacts.append({
-                        "phone": str(phone).strip(),
+                        "phone": clean_phone_cell(phone),
                         "name": str(name).strip(),
                         "enterprise_id": r_ent,
                         "agent_id": r_ag,
@@ -505,13 +587,50 @@ async def trigger_bulk_calls(
 
                 if phone:
                     contacts.append({
-                        "phone": str(phone).strip(),
+                        "phone": clean_phone_cell(phone),
                         "name": str(name).strip() if name else "Customer",
                         "enterprise_id": str(r_ent).strip() if r_ent else enterprise_id,
                         "agent_id": str(r_ag).strip() if r_ag else agent_id,
                         "campaign_id": str(r_cmp).strip() if r_cmp else batch_campaign_id,
                         "language": str(r_lang).strip() if r_lang else None
                     })
+
+        duplicates_skipped = []
+        if auto_redial:
+            # one person per number: the same number twice in the file is called once
+            from core import auto_dialer
+            seen = set()
+            unique_contacts = []
+            for contact in contacts:
+                key = auto_dialer.phone_key(contact["phone"])
+                if key and key in seen:
+                    duplicates_skipped.append(contact["phone"])
+                    continue
+                seen.add(key)
+                unique_contacts.append(contact)
+            contacts = unique_contacts
+
+            if not auto_dialer.in_window(auto_dialer._now()):
+                # started outside calling hours: queue everyone for the next allowed time
+                ent, ag, cmp = _auto_redial_ids(enterprise_id, agent_id, batch_campaign_id)
+                await auto_dialer.register_campaign(cmp, ent, ag, campaign_name, retry_interval_minutes)
+                queued = 0
+                for contact in contacts:
+                    ctx = {"source_file_name": file.filename}
+                    if contact.get("language"):
+                        ctx["language"] = contact["language"]
+                    if await auto_dialer.queue_first_call(cmp, ent, ag, campaign_name, contact["phone"],
+                                                          contact["name"], ctx):
+                        queued += 1
+                start_at = auto_dialer.speak_time(auto_dialer.into_window(auto_dialer._now()))
+                return {
+                    "success": True,
+                    "campaign_id": cmp,
+                    "status": "queued",
+                    "message": f"Outside calling hours (10 AM - 7 PM). {queued} call(s) will start on {start_at}.",
+                    "duplicates_skipped": duplicates_skipped,
+                    "details": [],
+                }
 
         initiated_calls = []
         for contact in contacts:
@@ -534,6 +653,9 @@ async def trigger_bulk_calls(
                 campaign_name=campaign_name,
                 context=call_context
             )
+            if auto_redial:
+                await _register_auto_redial(result, name, campaign_name, retry_interval_minutes,
+                                            call_context, phone_numbers=[phone])
             initiated_calls.append({
                 "phone_number": phone,
                 "customer_name": name,
@@ -549,8 +671,10 @@ async def trigger_bulk_calls(
         return {
             "success": True,
             "campaign_id": batch_campaign_id,
-            "message": f"Successfully processed file under campaign '{batch_campaign_id}'. Initiated {len(initiated_calls)} calls.",
-            "details": initiated_calls
+            "message": f"Successfully processed file under campaign '{batch_campaign_id}'. Initiated {len(initiated_calls)} calls."
+                       + (f" Skipped {len(duplicates_skipped)} repeated number(s)." if duplicates_skipped else ""),
+            "details": initiated_calls,
+            **({"duplicates_skipped": duplicates_skipped} if duplicates_skipped else {})
         }
     except Exception as e:
         logger.error(f"Error triggering bulk calls: {e}")
@@ -589,3 +713,62 @@ async def get_campaign_data(
         )
         
     return result
+
+
+# === Auto-dialer: campaign progress and controls ===
+
+@router.get("/auto-dialer/campaigns", summary="Auto-redial campaigns with per-status counts")
+async def auto_dialer_campaigns(
+    enterprise_id: str = Query(...),
+    agent_id: Optional[str] = Query(None)
+):
+    from core import auto_dialer
+    return {"success": True, "campaigns": await auto_dialer.list_campaigns(enterprise_id, agent_id)}
+
+
+@router.get("/auto-dialer/campaigns/{campaign_id}", summary="Auto-redial campaign: every contact and attempt")
+async def auto_dialer_campaign_detail(campaign_id: str, enterprise_id: str = Query(...)):
+    from core import auto_dialer
+    detail = await auto_dialer.campaign_detail(campaign_id, enterprise_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Auto-redial campaign not found.")
+    return {"success": True, **detail}
+
+
+@router.post("/auto-dialer/campaigns/{campaign_id}/pause", summary="Stop further redials for a campaign")
+async def auto_dialer_pause(campaign_id: str, enterprise_id: str = Query(...)):
+    from core import auto_dialer
+    if not await auto_dialer.set_paused(campaign_id, enterprise_id, True):
+        raise HTTPException(status_code=404, detail="Auto-redial campaign not found.")
+    return {"success": True, "paused": True}
+
+
+@router.post("/auto-dialer/campaigns/{campaign_id}/resume", summary="Continue redials for a campaign")
+async def auto_dialer_resume(campaign_id: str, enterprise_id: str = Query(...)):
+    from core import auto_dialer
+    if not await auto_dialer.set_paused(campaign_id, enterprise_id, False):
+        raise HTTPException(status_code=404, detail="Auto-redial campaign not found.")
+    return {"success": True, "paused": False}
+
+
+@router.post("/auto-dialer/contacts/{contact_id}/cancel", summary="Stop redialing one number")
+async def auto_dialer_cancel_contact(contact_id: str, enterprise_id: str = Query(...)):
+    from core import auto_dialer
+    if not await auto_dialer.cancel_contact(contact_id, enterprise_id):
+        raise HTTPException(status_code=404, detail="No pending redial for this number.")
+    return {"success": True}
+
+
+@router.post("/auto-dialer/contacts/{contact_id}/call-now", summary="Call one waiting number now (10 AM - 7 PM only)")
+async def auto_dialer_call_now(contact_id: str, enterprise_id: str = Query(...)):
+    from core import auto_dialer
+    ok, message = await auto_dialer.call_now(contact_id, enterprise_id)
+    if not ok:
+        raise HTTPException(status_code=400, detail=message)
+    return {"success": True, "message": message}
+
+
+@router.get("/auto-dialer/people/{phone}", summary="One person's calls and callbacks across all auto-redial campaigns")
+async def auto_dialer_person(phone: str, enterprise_id: str = Query(...)):
+    from core import auto_dialer
+    return {"success": True, **await auto_dialer.person_history(enterprise_id, phone)}
