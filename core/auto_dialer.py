@@ -59,7 +59,29 @@ MAX_INTERVAL_MINUTES = 24 * 60
 CALLBACK_MAX_DAYS = 14
 
 ANSWERED = {"completed"}
-NOT_ANSWERED = {"no-answer", "busy", "failed", "canceled", "cancelled"}
+VOICEMAIL = "voicemail"  # the line was "answered" by voicemail / a network recording -> not answered
+NOT_ANSWERED = {"no-answer", "busy", "failed", "canceled", "cancelled", VOICEMAIL}
+
+# Voicemail and operator recordings heard at the start of an auto-redial call. The phone network
+# reports these calls as "completed" (connected), so they are recognised from what is said.
+VOICEMAIL_LISTEN_SECONDS = 45
+VOICEMAIL_PHRASES = (
+    "record your message", "recording your message", "please record", "after the tone", "after the beep",
+    "at the tone", "leave a message", "leave your message", "voicemail", "voice mail", "mailbox",
+    "finished recording", "you may hang up", "is not answering", "please try again later", "try after some time",
+    "switched off", "not reachable", "out of coverage", "out of network", "currently unavailable",
+    "you are calling is busy", "you have called is busy", "you are calling is not available",
+    "you have called is not available", "you have dialled", "you have dialed", "does not exist",
+    "number is busy",
+    # Hindi (spoken / Devanagari) operator messages
+    "pahunch se bahar", "jis number", "switch off hai", "uplabdh nahi", "पहुंच से बाहर", "जिस नंबर",
+    "स्विच ऑफ", "संदेश रिकॉर्ड",
+)
+
+
+def looks_like_voicemail(text: Any) -> bool:
+    t = re.sub(r"\s+", " ", str(text or "").lower())
+    return any(p in t for p in VOICEMAIL_PHRASES)
 
 TICK_SECONDS = 60
 MAX_CALLS_PER_TICK = 20
@@ -507,6 +529,8 @@ async def on_call_outcome(call_sid: Optional[str], outcome: Optional[str], durat
         attempt = next((a for a in contact.get("attempts", []) if a.get("call_sid") == call_sid), None)
         if attempt is None or attempt.get("outcome") in ANSWERED | NOT_ANSWERED:
             return  # already decided (webhook + status check can both report)
+        if status in ANSWERED and attempt.get("voicemail"):
+            status = VOICEMAIL
         if status not in ANSWERED | NOT_ANSWERED:
             # ringing / in-progress: just remember the latest state
             await db["auto_dialer_contacts"].update_one(
@@ -525,6 +549,34 @@ async def on_call_outcome(call_sid: Optional[str], outcome: Optional[str], durat
         await _decide(contact["_id"], status)
     except Exception as e:
         logger.error(f"❌ [AutoDialer] on_call_outcome {call_sid}: {e}")
+
+
+async def mark_voicemail(call_sid: Optional[str]) -> bool:
+    """The AI heard voicemail / a network recording on this auto-redial call: count it as not answered.
+    Returns True when the call belongs to an auto-redial campaign."""
+    db = _db()
+    if db is None or not call_sid:
+        return False
+    contact = await db["auto_dialer_contacts"].find_one({"attempts.call_sid": call_sid})
+    if not contact:
+        return False
+    await db["auto_dialer_contacts"].update_one(
+        {"_id": contact["_id"], "attempts.call_sid": call_sid},
+        {"$set": {"attempts.$.voicemail": True, "updated_at": _now()}},
+    )
+    attempt = next((a for a in contact.get("attempts", []) if a.get("call_sid") == call_sid), {})
+    latest = (contact.get("attempts") or [{}])[-1]
+    if attempt.get("outcome") in ANSWERED and latest.get("call_sid") == call_sid:
+        # the "completed" result arrived first and stopped the redials: correct it
+        await db["auto_dialer_contacts"].update_one(
+            {"_id": contact["_id"], "attempts.call_sid": call_sid},
+            {"$set": {"attempts.$.outcome": VOICEMAIL, "status": CALLING, "updated_at": _now()}},
+        )
+        await db["auto_dialer_callbacks"].update_one(
+            {"call_sid": call_sid, "status": CB_DONE}, {"$set": {"status": CB_MISSED, "outcome": VOICEMAIL}})
+        await _decide(contact["_id"], VOICEMAIL)
+    logger.info(f"📞 [AutoDialer] voicemail detected on {call_sid} ({contact['campaign_id']}/{contact.get('phone')})")
+    return True
 
 
 async def _catch_up(call_sid: Optional[str]) -> None:

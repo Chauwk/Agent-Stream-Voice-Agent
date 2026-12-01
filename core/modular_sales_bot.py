@@ -1429,6 +1429,7 @@ class ModularSalesBot:
             "get_available_slots_tool": get_available_slots,
             "book_appointment_tool": book_appointment,
             "schedule_callback_tool": schedule_callback if callback_ready else None,
+            "auto_dialer_call": callback_ready,  # auto-redial campaign call (voicemail check below)
             "healthcare_access": healthcare_access,
             "appt_enterprise_id": appt_enterprise_id,
             "appt_toolkit": appt_toolkit,
@@ -1833,8 +1834,13 @@ class ModularSalesBot:
                             session_state["consecutive_silence_frames"] = 20
                             session_state["local_user_speaking"] = False
                             
-                            # Forward transcription text to the LLM processor queue
-                            await session_state["llm_queue"].put(transcript)
+                            # Auto-redial calls: voicemail / a network recording answered -> count it as
+                            # not answered (so it is redialed) and hang up instead of talking to it.
+                            if self._auto_dialer_voicemail(call_id, session_state, transcript):
+                                pass
+                            else:
+                                # Forward transcription text to the LLM processor queue
+                                await session_state["llm_queue"].put(transcript)
                         
         except websockets.exceptions.ConnectionClosed as e:
             logger.info(f"🔌 Deepgram connection closed for call {call_id}: code={e.code}, reason='{e.reason}'")
@@ -2766,6 +2772,32 @@ class ModularSalesBot:
             del self.connections[call_id]
             
         logger.info(f"🧹 Cleanup complete for call: {call_id}")
+
+    def _auto_dialer_voicemail(self, call_id: str, session_state: dict, transcript: str) -> bool:
+        """True when an auto-redial call reached voicemail; marks it and hangs up (in the background)."""
+        if not session_state.get("auto_dialer_call") or session_state.get("voicemail_detected"):
+            return bool(session_state.get("voicemail_detected"))
+        try:
+            from core import auto_dialer
+            started = session_state.get("start_time") or time.time()
+            if time.time() - started > auto_dialer.VOICEMAIL_LISTEN_SECONDS:
+                return False
+            if not auto_dialer.looks_like_voicemail(transcript):
+                return False
+            session_state["voicemail_detected"] = True
+            logger.info(f"📭 Voicemail detected on auto-redial call {call_id}: '{transcript}'. Hanging up.")
+
+            async def _finish():
+                try:
+                    await auto_dialer.mark_voicemail(session_state.get("outbound_call_sid"))
+                finally:
+                    await self.delayed_hangup(call_id)
+
+            asyncio.create_task(_finish())
+            return True
+        except Exception as vm_err:
+            logger.error(f"⚠️ Voicemail check failed for call {call_id}: {vm_err}")
+            return False
 
     async def delayed_hangup(self, call_id: str, delay_seconds: float = 3.0):
         """Clean up and disconnect the SIP call after final speech has finished playing"""
