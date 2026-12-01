@@ -63,12 +63,27 @@ class OutboundCallRequest(BaseModel):
 
     auto_redial: Optional[bool] = Field(
         False,
-        description="Auto-dialer: redial unanswered numbers (max 4 attempts, 10 AM-7 PM IST). Off by default."
+        description="Auto-dialer: redial unanswered numbers within the campaign's calling hours. Off by default."
     )
     retry_interval_minutes: Optional[int] = Field(
         None,
         example=180,
-        description="Auto-dialer: minutes between attempts (2-1440 while testing, default 180)."
+        description="Auto-dialer: minutes between calls (2-1440, default 180)."
+    )
+    max_attempts: Optional[int] = Field(
+        None,
+        example=4,
+        description="Auto-dialer: maximum calls per number, the first call included (1-10, default 4)."
+    )
+    window_start: Optional[str] = Field(
+        None,
+        example="10:00",
+        description="Auto-dialer: calling hours start, HH:MM India time (not before 08:00, default 10:00)."
+    )
+    window_end: Optional[str] = Field(
+        None,
+        example="19:00",
+        description="Auto-dialer: calling hours end, HH:MM India time (not after 20:00, default 19:00)."
     )
 
 class WebhookCallbackPayload(BaseModel):
@@ -151,14 +166,17 @@ async def trigger_call(payload: OutboundCallRequest):
             detail="Target phone number must be provided in 'phone_number'."
         )
 
+    ad_settings = None
     if payload.auto_redial:
         from core import auto_dialer
-        if not auto_dialer.in_window(auto_dialer._now()):
-            # Auto-redial campaign started outside calling hours: wait for the next allowed time
+        ad_settings = _auto_redial_settings(payload.retry_interval_minutes, payload.max_attempts,
+                                            payload.window_start, payload.window_end)
+        if not auto_dialer.in_window(auto_dialer._now(), ad_settings["window"]):
+            # Auto-redial campaign started outside its calling hours: wait for the start time
             return await _queue_auto_redial(
                 [p.strip() for p in str(target_phones).split(",") if p.strip()],
                 payload.customer_name, payload.enterprise_id, payload.agent_id, payload.campaign_id,
-                payload.campaign_name, payload.retry_interval_minutes, payload.context,
+                payload.campaign_name, ad_settings, payload.context,
             )
 
     result = await call_controller.initiate_outbound_call(
@@ -173,7 +191,7 @@ async def trigger_call(payload: OutboundCallRequest):
 
     if payload.auto_redial:
         await _register_auto_redial(
-            result, payload.customer_name, payload.campaign_name, payload.retry_interval_minutes, payload.context
+            result, payload.customer_name, payload.campaign_name, ad_settings, payload.context
         )
     
     if not result.get("success"):
@@ -185,6 +203,23 @@ async def trigger_call(payload: OutboundCallRequest):
     return result
 
 
+def _auto_redial_settings(retry_interval_minutes, max_attempts, window_start, window_end):
+    """The portal's auto-redial settings, checked; a wrong value is a 400 with a readable message."""
+    from core import auto_dialer
+    try:
+        return auto_dialer.make_settings(retry_interval_minutes, max_attempts, window_start, window_end)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+
+def _queued_message(settings, queued):
+    from core import auto_dialer
+    win = settings["window"]
+    start_at = auto_dialer.speak_time(auto_dialer.into_window(auto_dialer._now(), win))
+    return (f"Outside calling hours ({auto_dialer.window_text(win)}). "
+            f"{queued} call(s) will start on {start_at}.")
+
+
 def _auto_redial_ids(enterprise_id, agent_id, campaign_id):
     """Same defaults as call_controller.initiate_outbound_call."""
     ent = (enterprise_id or "").strip() or "ent_default"
@@ -194,29 +229,28 @@ def _auto_redial_ids(enterprise_id, agent_id, campaign_id):
 
 
 async def _queue_auto_redial(phones, customer_name, enterprise_id, agent_id, campaign_id, campaign_name,
-                             retry_interval_minutes, context):
+                             settings, context):
     """Auto-redial campaign started outside 10 AM - 7 PM: nobody is called now; the first calls
     start at the next allowed time."""
     from core import auto_dialer
     ent, ag, cmp = _auto_redial_ids(enterprise_id, agent_id, campaign_id)
-    await auto_dialer.register_campaign(cmp, ent, ag, (campaign_name or "").strip() or None, retry_interval_minutes)
+    await auto_dialer.register_campaign(cmp, ent, ag, (campaign_name or "").strip() or None, settings)
     queued = 0
     for ph in phones:
         if await auto_dialer.queue_first_call(cmp, ent, ag, (campaign_name or "").strip() or None, ph,
                                               customer_name, context):
             queued += 1
-    start_at = auto_dialer.speak_time(auto_dialer.into_window(auto_dialer._now()))
     return {
         "success": True,
         "campaign_id": cmp,
         "enterprise_id": ent,
         "agent_id": ag,
         "status": "queued",
-        "message": f"Outside calling hours (10 AM - 7 PM). {queued} call(s) will start on {start_at}.",
+        "message": _queued_message(settings, queued),
     }
 
 
-async def _register_auto_redial(result, customer_name, campaign_name, retry_interval_minutes, context,
+async def _register_auto_redial(result, customer_name, campaign_name, settings, context,
                                 phone_numbers=None):
     """Auto-dialer: remember the first attempt of each number so unanswered ones are redialed."""
     try:
@@ -225,7 +259,7 @@ async def _register_auto_redial(result, customer_name, campaign_name, retry_inte
         if not cmp_id:
             return
         ent, ag = result.get("enterprise_id"), result.get("agent_id")
-        await auto_dialer.register_campaign(cmp_id, ent, ag, campaign_name, retry_interval_minutes)
+        await auto_dialer.register_campaign(cmp_id, ent, ag, campaign_name, settings)
         for c in result.get("calls") or []:
             await auto_dialer.register_first_call(cmp_id, ent, ag, campaign_name, c["phone_number"],
                                                   customer_name, context, c["call_sid"])
@@ -467,13 +501,19 @@ async def trigger_bulk_calls(
     agent_id: Optional[str] = Query(None, description="Agent ID for AI configuration"),
     campaign_id: Optional[str] = Query(None, description="Campaign ID (Auto-generated if omitted)"),
     campaign_name: Optional[str] = Query(None, description="Human-readable campaign name, persisted and returned in campaign listings"),
-    auto_redial: bool = Query(False, description="Auto-dialer: redial unanswered numbers (max 4 attempts, 10 AM-7 PM IST)"),
-    retry_interval_minutes: Optional[int] = Query(None, description="Auto-dialer: minutes between attempts (2-1440 while testing, default 180)")
+    auto_redial: bool = Query(False, description="Auto-dialer: redial unanswered numbers within the campaign's calling hours"),
+    retry_interval_minutes: Optional[int] = Query(None, description="Auto-dialer: minutes between calls (2-1440, default 180)"),
+    max_attempts: Optional[int] = Query(None, description="Auto-dialer: maximum calls per number (1-10, default 4)"),
+    window_start: Optional[str] = Query(None, description="Auto-dialer: calling hours start HH:MM (not before 08:00, default 10:00)"),
+    window_end: Optional[str] = Query(None, description="Auto-dialer: calling hours end HH:MM (not after 20:00, default 19:00)")
 ):
     filename = file.filename.lower()
     if not (filename.endswith('.csv') or filename.endswith('.xlsx')):
         raise HTTPException(status_code=400, detail="Only CSV and Excel (.xlsx) files are supported.")
     
+    ad_settings = _auto_redial_settings(retry_interval_minutes, max_attempts, window_start, window_end) \
+        if auto_redial else None
+
     # Auto-generate a single campaign_id for this bulk batch if omitted
     batch_campaign_id = campaign_id or f"cmp_bulk_{datetime.now().strftime('%Y%m%d')}_{uuid.uuid4().hex[:8]}"
 
@@ -610,10 +650,10 @@ async def trigger_bulk_calls(
                 unique_contacts.append(contact)
             contacts = unique_contacts
 
-            if not auto_dialer.in_window(auto_dialer._now()):
-                # started outside calling hours: queue everyone for the next allowed time
+            if not auto_dialer.in_window(auto_dialer._now(), ad_settings["window"]):
+                # started outside its calling hours: queue everyone for the start time
                 ent, ag, cmp = _auto_redial_ids(enterprise_id, agent_id, batch_campaign_id)
-                await auto_dialer.register_campaign(cmp, ent, ag, campaign_name, retry_interval_minutes)
+                await auto_dialer.register_campaign(cmp, ent, ag, campaign_name, ad_settings)
                 queued = 0
                 for contact in contacts:
                     ctx = {"source_file_name": file.filename}
@@ -622,12 +662,11 @@ async def trigger_bulk_calls(
                     if await auto_dialer.queue_first_call(cmp, ent, ag, campaign_name, contact["phone"],
                                                           contact["name"], ctx):
                         queued += 1
-                start_at = auto_dialer.speak_time(auto_dialer.into_window(auto_dialer._now()))
                 return {
                     "success": True,
                     "campaign_id": cmp,
                     "status": "queued",
-                    "message": f"Outside calling hours (10 AM - 7 PM). {queued} call(s) will start on {start_at}.",
+                    "message": _queued_message(ad_settings, queued),
                     "duplicates_skipped": duplicates_skipped,
                     "details": [],
                 }
@@ -654,7 +693,7 @@ async def trigger_bulk_calls(
                 context=call_context
             )
             if auto_redial:
-                await _register_auto_redial(result, name, campaign_name, retry_interval_minutes,
+                await _register_auto_redial(result, name, campaign_name, ad_settings,
                                             call_context, phone_numbers=[phone])
             initiated_calls.append({
                 "phone_number": phone,

@@ -8,9 +8,11 @@ Every other campaign works exactly as before.
 2. Auto-redial    Not answered (no-answer / busy / failed / canceled) -> call again after the
                   campaign's interval. Max MAX_ATTEMPTS calls, the first call included.
                   Answered ("completed") -> stop.
-3. Calling hours  Calls only START between 10:00 and 19:00 India time. A time outside moves to
-                  the next allowed time (6 PM + 3 h -> next day 10 AM). A campaign started
-                  outside the hours waits (queued) until 10 AM.
+3. Calling hours  Set per campaign in the portal (default 10:00-19:00 India time), always inside
+                  8:00-20:00. Calls only START inside the hours; a time outside moves to the
+                  next allowed time (6 PM + 3 h -> next day start). A campaign started outside
+                  its hours waits (queued) until the start time.
+                  The gap between calls and the number of calls are also set per campaign.
 4. Callbacks      In an auto-redial call, if the person says "call me later", the AI asks for a
                   time and calls the schedule_callback tool. The callback is kept separately
                   (auto_dialer_callbacks), is called FIRST when due, does not use up one of the
@@ -22,8 +24,8 @@ Safety            Each due call is claimed with one atomic update (no double cal
                   treated as failed.
 
 Collections
-  auto_dialer_campaigns  { campaign_id, enterprise_id, agent_id, campaign_name,
-                           retry_interval_minutes, max_attempts, paused }
+  auto_dialer_campaigns  { campaign_id, enterprise_id, agent_id, campaign_name, retry_interval_minutes,
+                           max_attempts, window_start_minute, window_end_minute, paused }
   auto_dialer_contacts   { campaign_id, enterprise_id, agent_id, campaign_name, phone, phone_key,
                            customer_name, context, attempts[], earlier_attempts[], attempt_count,
                            status, next_attempt_at, callback_at, callback_note, last_outcome }
@@ -44,11 +46,15 @@ logger = logging.getLogger(__name__)
 
 # ---- rules ------------------------------------------------------------------
 IST = timezone(timedelta(hours=5, minutes=30))  # India has no daylight saving
-WINDOW_START_HOUR = 10  # first call may start at 10:00
-WINDOW_END_HOUR = 19  # last call must start before 19:00
-MAX_ATTEMPTS = 4
+# Calling hours are chosen per campaign, always inside these hard limits (minutes from midnight).
+EARLIEST_MINUTE = 8 * 60  # never before 8:00 AM
+LATEST_MINUTE = 20 * 60  # never after 8:00 PM
+MIN_WINDOW_MINUTES = 30
+DEFAULT_WINDOW = (10 * 60, 19 * 60)  # 10 AM - 7 PM
+MAX_ATTEMPTS = 4  # default
+MAX_ATTEMPTS_LIMIT = 10
 DEFAULT_INTERVAL_MINUTES = 180
-MIN_INTERVAL_MINUTES = 2  # TESTING ONLY: set back to 30 before release
+MIN_INTERVAL_MINUTES = 2
 MAX_INTERVAL_MINUTES = 24 * 60
 CALLBACK_MAX_DAYS = 14
 
@@ -132,6 +138,9 @@ def phone_key(phone: Any) -> str:
 
 
 # ---- calling hours ----------------------------------------------------------
+Window = Tuple[int, int]  # (start, end) in minutes from midnight, India time
+
+
 def clamp_interval(minutes: Optional[int]) -> int:
     try:
         m = int(minutes or DEFAULT_INTERVAL_MINUTES)
@@ -140,23 +149,100 @@ def clamp_interval(minutes: Optional[int]) -> int:
     return max(MIN_INTERVAL_MINUTES, min(MAX_INTERVAL_MINUTES, m))
 
 
-def in_window(dt: datetime) -> bool:
+def clamp_attempts(n: Any) -> int:
+    try:
+        v = int(n or MAX_ATTEMPTS)
+    except (TypeError, ValueError):
+        v = MAX_ATTEMPTS
+    return max(1, min(MAX_ATTEMPTS_LIMIT, v))
+
+
+def parse_hhmm(value: Any) -> Optional[int]:
+    """'09:30' / '9:30' -> 570 minutes from midnight."""
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", str(value or ""))
+    if not m:
+        return None
+    h, mi = int(m.group(1)), int(m.group(2))
+    if h > 23 or mi > 59:
+        return None
+    return h * 60 + mi
+
+
+def fmt_minute(m: int) -> str:
+    """570 -> '9:30 AM'."""
+    h, mi = divmod(int(m), 60)
+    return f"{(h % 12) or 12}:{mi:02d} {'AM' if h < 12 else 'PM'}"
+
+
+def window_text(win: Window) -> str:
+    return f"{fmt_minute(win[0])} - {fmt_minute(win[1])}"
+
+
+def make_settings(retry_interval_minutes: Any = None, max_attempts: Any = None,
+                  window_start: Any = None, window_end: Any = None) -> Dict[str, Any]:
+    """Validates the portal's auto-redial settings. Raises ValueError with a readable message."""
+    if retry_interval_minutes not in (None, ""):
+        try:
+            iv = int(retry_interval_minutes)
+        except (TypeError, ValueError):
+            raise ValueError("The gap between calls must be a number of minutes.")
+        if not MIN_INTERVAL_MINUTES <= iv <= MAX_INTERVAL_MINUTES:
+            raise ValueError(f"The gap between calls must be between {MIN_INTERVAL_MINUTES} minutes and 24 hours.")
+    else:
+        iv = DEFAULT_INTERVAL_MINUTES
+    if max_attempts not in (None, ""):
+        try:
+            att = int(max_attempts)
+        except (TypeError, ValueError):
+            raise ValueError("The number of calls must be a number.")
+        if not 1 <= att <= MAX_ATTEMPTS_LIMIT:
+            raise ValueError(f"The number of calls per number must be between 1 and {MAX_ATTEMPTS_LIMIT}.")
+    else:
+        att = MAX_ATTEMPTS
+    start = DEFAULT_WINDOW[0] if window_start in (None, "") else parse_hhmm(window_start)
+    end = DEFAULT_WINDOW[1] if window_end in (None, "") else parse_hhmm(window_end)
+    if start is None or end is None:
+        raise ValueError("Calling hours must be times like 09:30.")
+    if start < EARLIEST_MINUTE or end > LATEST_MINUTE:
+        raise ValueError("Calling hours must be between 8:00 AM and 8:00 PM.")
+    if end - start < MIN_WINDOW_MINUTES:
+        raise ValueError("The calling end time must be at least 30 minutes after the start time.")
+    return {"retry_interval_minutes": iv, "max_attempts": att, "window": (start, end)}
+
+
+def window_of(cmp: Optional[Dict[str, Any]]) -> Window:
+    """A campaign's calling hours (old campaigns: 10 AM - 7 PM), always inside 8 AM - 8 PM."""
+    cmp = cmp or {}
+    start, end = cmp.get("window_start_minute"), cmp.get("window_end_minute")
+    if not isinstance(start, int) or not isinstance(end, int):
+        return DEFAULT_WINDOW
+    start, end = max(EARLIEST_MINUTE, start), min(LATEST_MINUTE, end)
+    return (start, end) if end - start >= MIN_WINDOW_MINUTES else DEFAULT_WINDOW
+
+
+def _minute_of(dt: datetime) -> int:
     local = dt.astimezone(IST)
-    return WINDOW_START_HOUR <= local.hour < WINDOW_END_HOUR
+    return local.hour * 60 + local.minute
 
 
-def into_window(dt: datetime) -> datetime:
+def in_window(dt: datetime, win: Window = DEFAULT_WINDOW) -> bool:
+    return win[0] <= _minute_of(dt) < win[1]
+
+
+def into_window(dt: datetime, win: Window = DEFAULT_WINDOW) -> datetime:
     """The first allowed calling time at or after `dt` (returned in UTC)."""
     local = dt.astimezone(IST)
-    if local.hour < WINDOW_START_HOUR:
-        local = local.replace(hour=WINDOW_START_HOUR, minute=0, second=0, microsecond=0)
-    elif local.hour >= WINDOW_END_HOUR:
-        local = (local + timedelta(days=1)).replace(hour=WINDOW_START_HOUR, minute=0, second=0, microsecond=0)
+    m = local.hour * 60 + local.minute
+    sh, sm = divmod(win[0], 60)
+    if m < win[0]:
+        local = local.replace(hour=sh, minute=sm, second=0, microsecond=0)
+    elif m >= win[1]:
+        local = (local + timedelta(days=1)).replace(hour=sh, minute=sm, second=0, microsecond=0)
     return local.astimezone(timezone.utc)
 
 
-def next_attempt_time(after: datetime, interval_minutes: int) -> datetime:
-    return into_window(after + timedelta(minutes=interval_minutes))
+def next_attempt_time(after: datetime, interval_minutes: int, win: Window = DEFAULT_WINDOW) -> datetime:
+    return into_window(after + timedelta(minutes=interval_minutes), win)
 
 
 def speak_time(dt: datetime) -> str:
@@ -197,21 +283,27 @@ async def register_campaign(
     enterprise_id: str,
     agent_id: str,
     campaign_name: Optional[str],
-    retry_interval_minutes: Optional[int],
+    settings: Optional[Dict[str, Any]] = None,
 ) -> None:
+    """Saves the campaign's auto-redial settings (from make_settings)."""
     db = _db()
     if db is None or not campaign_id:
         return
+    settings = settings or make_settings()
+    win = settings.get("window") or DEFAULT_WINDOW
     now = _now()
     await db["auto_dialer_campaigns"].update_one(
         {"campaign_id": campaign_id},
         {
-            "$setOnInsert": {"created_at": now, "paused": False, "max_attempts": MAX_ATTEMPTS},
+            "$setOnInsert": {"created_at": now, "paused": False},
             "$set": {
                 "enterprise_id": enterprise_id,
                 "agent_id": agent_id,
                 "campaign_name": campaign_name,
-                "retry_interval_minutes": clamp_interval(retry_interval_minutes),
+                "retry_interval_minutes": clamp_interval(settings.get("retry_interval_minutes")),
+                "max_attempts": clamp_attempts(settings.get("max_attempts")),
+                "window_start_minute": int(win[0]),
+                "window_end_minute": int(win[1]),
                 "updated_at": now,
             },
         },
@@ -245,6 +337,7 @@ async def _upsert_contact(
     coll = db["auto_dialer_contacts"]
     now = _now()
     queued = attempt is None
+    win = window_of(await _campaign(campaign_id))
     first = [] if queued else [{**attempt, "number": 1}]
     existing = await coll.find_one({"campaign_id": campaign_id, "phone_key": key})
     if existing is None:
@@ -263,7 +356,7 @@ async def _upsert_contact(
             "earlier_attempts": [],
             "attempt_count": 0 if queued else 1,
             "status": QUEUED if queued else CALLING,
-            "next_attempt_at": into_window(now) if queued else None,
+            "next_attempt_at": into_window(now, win) if queued else None,
             "callback_at": None,
             "last_outcome": None,
         }
@@ -285,7 +378,7 @@ async def _upsert_contact(
                 "attempts": first,
                 "attempt_count": 0 if queued else 1,
                 "status": QUEUED if queued else CALLING,
-                "next_attempt_at": into_window(now) if queued else None,
+                "next_attempt_at": into_window(now, win) if queued else None,
                 "callback_at": None,
                 "last_outcome": None,
                 "customer_name": customer_name,
@@ -374,12 +467,13 @@ async def _decide(contact_id: Any, outcome: str) -> None:
     update: Dict[str, Any] = {"last_outcome": outcome, "updated_at": now}
     if outcome in ANSWERED:
         update.update({"status": ANSWERED_S, "next_attempt_at": None})
-    elif contact.get("attempt_count", 1) >= int(cmp.get("max_attempts") or MAX_ATTEMPTS):
+    elif contact.get("attempt_count", 1) >= clamp_attempts(cmp.get("max_attempts")):
         update.update({"status": EXHAUSTED, "next_attempt_at": None})
     else:
         update.update({
             "status": PAUSED if cmp.get("paused") else RETRY,
-            "next_attempt_at": next_attempt_time(now, clamp_interval(cmp.get("retry_interval_minutes"))),
+            "next_attempt_at": next_attempt_time(now, clamp_interval(cmp.get("retry_interval_minutes")),
+                                                 window_of(cmp)),
         })
     await db["auto_dialer_contacts"].update_one({"_id": contact_id}, {"$set": update})
     logger.info(f"📞 [AutoDialer] {contact['campaign_id']}/{contact.get('phone')}: call "
@@ -471,7 +565,7 @@ def _parse_callback_time(date_str: str, time_str: str) -> Optional[datetime]:
     return datetime(day.year, day.month, day.day, hour, minute, tzinfo=IST)
 
 
-def callback_guidance(now: Optional[datetime] = None) -> str:
+def callback_guidance(now: Optional[datetime] = None, win: Window = DEFAULT_WINDOW) -> str:
     """Added to the AI instructions only for calls of auto-redial campaigns."""
     local = (now or _now()).astimezone(IST)
     hour = local.strftime("%I").lstrip("0") or "12"
@@ -480,7 +574,8 @@ def callback_guidance(now: Optional[datetime] = None) -> str:
         f"Today is {local.strftime('%A')}, {local.strftime('%Y-%m-%d')}; the time now is "
         f"{hour}:{local.strftime('%M %p')} (India time).\n"
         "- If the customer is busy or asks to be called later, politely ask which day and time suits them.\n"
-        "- Calls can only be made between 10 AM and 7 PM (India time), within the next 14 days.\n"
+        f"- Calls can only be made between {fmt_minute(win[0])} and {fmt_minute(win[1])} (India time), "
+        "within the next 14 days.\n"
         "- Vague times: morning = 11:00, afternoon = 15:00, after lunch = 14:00, evening = 17:00, "
         "tomorrow without a time = tomorrow 11:00.\n"
         "- Then call schedule_callback with callback_date as YYYY-MM-DD and callback_time as HH:MM (24-hour).\n"
@@ -492,6 +587,17 @@ def callback_guidance(now: Optional[datetime] = None) -> str:
 
 
 NO_CALLBACK_HERE = "A callback cannot be scheduled on this call. Tell the customer the team will reach out again."
+
+
+async def callback_guidance_for_call(call_sid: Optional[str]) -> Optional[str]:
+    """The callback instructions for this call, or None when it is not an auto-redial call."""
+    db = _db()
+    if db is None or not call_sid:
+        return None
+    contact = await db["auto_dialer_contacts"].find_one({"attempts.call_sid": call_sid}, {"campaign_id": 1})
+    if not contact:
+        return None
+    return callback_guidance(win=window_of(await _campaign(contact["campaign_id"])))
 
 
 async def request_callback(call_sid: Optional[str], date_str: str, time_str: str, note: str = "",
@@ -511,19 +617,20 @@ async def request_callback(call_sid: Optional[str], date_str: str, time_str: str
         return f"That time has already passed (it is now {speak_time(now)}). Ask the customer for a later time."
     if when > now + timedelta(days=CALLBACK_MAX_DAYS):
         return f"Callbacks can only be booked within the next {CALLBACK_MAX_DAYS} days. Ask for an earlier day."
-    if not in_window(when):
+    win = window_of(await _campaign(contact["campaign_id"]))
+    if not in_window(when, win):
         local = when.astimezone(IST)
-        if local.hour < WINDOW_START_HOUR:
-            suggestion = local.replace(hour=WINDOW_START_HOUR, minute=0)
-            return ("Calls are only made between 10 AM and 7 PM. Not saved. Offer the customer "
-                    f"{speak_time(suggestion)} instead.")
-        next_day = (local + timedelta(days=1)).replace(hour=WINDOW_START_HOUR, minute=0)
-        same_day_last = local.replace(hour=WINDOW_END_HOUR - 1, minute=30)
+        hours = f"Calls are only made between {fmt_minute(win[0])} and {fmt_minute(win[1])}. Not saved."
+        sh, sm = divmod(win[0], 60)
+        if _minute_of(when) < win[0]:
+            suggestion = local.replace(hour=sh, minute=sm)
+            return f"{hours} Offer the customer {speak_time(suggestion)} instead."
+        next_day = (local + timedelta(days=1)).replace(hour=sh, minute=sm)
+        lh, lm = divmod(win[1] - 30, 60)
+        same_day_last = local.replace(hour=lh, minute=lm)
         if same_day_last > now:
-            return ("Calls are only made between 10 AM and 7 PM. Not saved. Offer the customer "
-                    f"{speak_time(same_day_last)} or {speak_time(next_day)} instead.")
-        return ("Calls are only made between 10 AM and 7 PM. Not saved. Offer the customer "
-                f"{speak_time(next_day)} instead.")
+            return f"{hours} Offer the customer {speak_time(same_day_last)} or {speak_time(next_day)} instead."
+        return f"{hours} Offer the customer {speak_time(next_day)} instead."
 
     when_utc = when.astimezone(timezone.utc)
     clean_note = (note or "").strip()[:300] or None
@@ -645,11 +752,22 @@ async def _recheck_stuck_calls() -> None:
         await db["auto_dialer_contacts"].update_one({"_id": contact["_id"]}, {"$set": {"updated_at": now}})
 
 
-async def _paused_campaign_ids() -> List[str]:
+async def _campaigns_open_now(now: datetime) -> List[str]:
+    """Campaigns with calls due now that are not paused and are inside their own calling hours."""
     db = _db()
     if db is None:
         return []
-    return [c["campaign_id"] async for c in db["auto_dialer_campaigns"].find({"paused": True}, {"campaign_id": 1})]
+    due = set(await db["auto_dialer_contacts"].distinct(
+        "campaign_id", {"status": {"$in": [RETRY, QUEUED]}, "next_attempt_at": {"$lte": now}}))
+    due |= set(await db["auto_dialer_callbacks"].distinct(
+        "campaign_id", {"status": CB_SCHEDULED, "scheduled_at": {"$lte": now}}))
+    if not due:
+        return []
+    out = []
+    async for cmp in db["auto_dialer_campaigns"].find({"campaign_id": {"$in": list(due)}}):
+        if not cmp.get("paused") and in_window(now, window_of(cmp)):
+            out.append(cmp["campaign_id"])
+    return out
 
 
 async def tick() -> None:
@@ -658,15 +776,17 @@ async def tick() -> None:
         return
     await _recheck_stuck_calls()
     now = _now()
-    if not in_window(now):
-        return
+    if not in_window(now, (EARLIEST_MINUTE, LATEST_MINUTE)):
+        return  # outside 8 AM - 8 PM nobody is ever called
     placed = 0
-    paused = await _paused_campaign_ids()
+    open_ids = await _campaigns_open_now(now)
+    if not open_ids:
+        return
 
     # 1) callbacks first
     while placed < MAX_CALLS_PER_TICK:
         cb = await db["auto_dialer_callbacks"].find_one_and_update(
-            {"status": CB_SCHEDULED, "scheduled_at": {"$lte": now}, "campaign_id": {"$nin": paused}},
+            {"status": CB_SCHEDULED, "scheduled_at": {"$lte": now}, "campaign_id": {"$in": open_ids}},
             {"$set": {"status": CB_CALLING, "updated_at": now}},
             sort=[("scheduled_at", 1)],
         )
@@ -690,7 +810,7 @@ async def tick() -> None:
     # 2) retries and queued first calls
     while placed < MAX_CALLS_PER_TICK:
         contact = await db["auto_dialer_contacts"].find_one_and_update(
-            {"status": {"$in": [RETRY, QUEUED]}, "next_attempt_at": {"$lte": now}},
+            {"status": {"$in": [RETRY, QUEUED]}, "next_attempt_at": {"$lte": now}, "campaign_id": {"$in": open_ids}},
             {"$set": {"status": CALLING, "updated_at": now}},
             sort=[("next_attempt_at", 1)],
         )
@@ -707,8 +827,8 @@ async def tick() -> None:
 
 async def run_forever() -> None:
     await ensure_indexes()
-    logger.info("📞 [AutoDialer] scheduler started (every %ss, window %s:00-%s:00 IST, max %s calls)",
-                TICK_SECONDS, WINDOW_START_HOUR, WINDOW_END_HOUR, MAX_ATTEMPTS)
+    logger.info("📞 [AutoDialer] scheduler started (every %ss; calling hours per campaign, within %s)",
+                TICK_SECONDS, window_text((EARLIEST_MINUTE, LATEST_MINUTE)))
     while True:
         try:
             await tick()
@@ -737,11 +857,12 @@ async def set_paused(campaign_id: str, enterprise_id: str, paused: bool) -> bool
         )
     else:
         # resume: due calls happen at the next allowed time, not all at once
+        win = window_of(await _campaign(campaign_id))
         async for c in db["auto_dialer_contacts"].find({"campaign_id": campaign_id, "status": PAUSED}):
             nxt = _aware(c.get("next_attempt_at")) or _now()
             await db["auto_dialer_contacts"].update_one(
                 {"_id": c["_id"]},
-                {"$set": {"status": RETRY, "next_attempt_at": into_window(max(nxt, _now())), "updated_at": _now()}},
+                {"$set": {"status": RETRY, "next_attempt_at": into_window(max(nxt, _now()), win), "updated_at": _now()}},
             )
     return True
 
@@ -775,8 +896,9 @@ async def call_now(contact_id: str, enterprise_id: str) -> Tuple[bool, str]:
     if db is None or not contact:
         return False, "Number not found."
     now = _now()
-    if not in_window(now):
-        return False, "Calls can only be made between 10 AM and 7 PM."
+    win = window_of(await _campaign(contact["campaign_id"]))
+    if not in_window(now, win):
+        return False, f"Calls can only be made between {fmt_minute(win[0])} and {fmt_minute(win[1])}."
     status = contact.get("status")
     if status == CALLBACK_S:
         res = await db["auto_dialer_callbacks"].update_one(
@@ -803,7 +925,7 @@ def _attempt_view(a: Dict[str, Any]) -> Dict[str, Any]:
             "at": _iso(a.get("at")), "outcome": a.get("outcome") or a.get("state"), "duration": a.get("duration")}
 
 
-def _contact_view(c: Dict[str, Any]) -> Dict[str, Any]:
+def _contact_view(c: Dict[str, Any], max_attempts: int = MAX_ATTEMPTS) -> Dict[str, Any]:
     return {
         "id": str(c["_id"]),
         "campaign_id": c.get("campaign_id"),
@@ -813,7 +935,7 @@ def _contact_view(c: Dict[str, Any]) -> Dict[str, Any]:
         "customer_name": c.get("customer_name"),
         "status": c.get("status"),
         "attempt_count": c.get("attempt_count", 0),
-        "max_attempts": MAX_ATTEMPTS,
+        "max_attempts": max_attempts,
         "last_outcome": c.get("last_outcome"),
         "next_attempt_at": _iso(c.get("next_attempt_at")),
         "callback_at": _iso(c.get("callback_at")),
@@ -844,7 +966,8 @@ async def list_campaigns(enterprise_id: str, agent_id: Optional[str] = None) -> 
             "campaign_id": cmp["campaign_id"],
             "campaign_name": cmp.get("campaign_name"),
             "retry_interval_minutes": cmp.get("retry_interval_minutes"),
-            "max_attempts": cmp.get("max_attempts", MAX_ATTEMPTS),
+            "max_attempts": clamp_attempts(cmp.get("max_attempts")),
+            "calling_window": window_text(window_of(cmp)),
             "paused": bool(cmp.get("paused")),
             "counts": counts,
             "contacts_total": sum(counts.values()),
@@ -868,17 +991,21 @@ async def campaign_detail(campaign_id: str, enterprise_id: str) -> Optional[Dict
     cmp = await db["auto_dialer_campaigns"].find_one({"campaign_id": campaign_id, "enterprise_id": enterprise_id})
     if not cmp:
         return None
-    contacts = [_contact_view(c) async for c in db["auto_dialer_contacts"].find({"campaign_id": campaign_id}).sort("created_at", 1)]
+    att = clamp_attempts(cmp.get("max_attempts"))
+    win = window_of(cmp)
+    contacts = [_contact_view(c, att) async for c in db["auto_dialer_contacts"].find({"campaign_id": campaign_id}).sort("created_at", 1)]
     callbacks = [_callback_view(cb) async for cb in
                  db["auto_dialer_callbacks"].find({"campaign_id": campaign_id}).sort("scheduled_at", 1)]
     return {
         "campaign_id": campaign_id,
         "campaign_name": cmp.get("campaign_name"),
         "retry_interval_minutes": cmp.get("retry_interval_minutes"),
-        "max_attempts": cmp.get("max_attempts", MAX_ATTEMPTS),
+        "max_attempts": att,
         "paused": bool(cmp.get("paused")),
-        "calling_window": f"{WINDOW_START_HOUR}:00-{WINDOW_END_HOUR}:00 IST",
-        "in_calling_hours": in_window(_now()),
+        "calling_window": window_text(win),
+        "window_start": f"{win[0] // 60:02d}:{win[0] % 60:02d}",
+        "window_end": f"{win[1] // 60:02d}:{win[1] % 60:02d}",
+        "in_calling_hours": in_window(_now(), win),
         "contacts": contacts,
         "callbacks": callbacks,
     }
@@ -890,8 +1017,9 @@ async def person_history(enterprise_id: str, phone: str) -> Dict[str, Any]:
     key = phone_key(phone)
     if db is None or not key:
         return {"phone_key": key, "campaigns": [], "callbacks": [], "total_calls": 0}
-    rows = [_contact_view(c) async for c in db["auto_dialer_contacts"].find(
-        {"enterprise_id": enterprise_id, "phone_key": key}).sort("created_at", 1)]
+    rows = []
+    async for c in db["auto_dialer_contacts"].find({"enterprise_id": enterprise_id, "phone_key": key}).sort("created_at", 1):
+        rows.append(_contact_view(c, clamp_attempts((await _campaign(c["campaign_id"])).get("max_attempts"))))
     callbacks = [_callback_view(cb) async for cb in db["auto_dialer_callbacks"].find(
         {"enterprise_id": enterprise_id, "phone_key": key}).sort("scheduled_at", 1)]
     total = sum(len(r["attempts"]) + len(r["earlier_attempts"]) for r in rows)

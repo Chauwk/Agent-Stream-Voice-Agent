@@ -1176,7 +1176,7 @@ class ModularSalesBot:
                 """Schedule a call back at the time the customer asked for.
 
                 Use when the customer is busy or asks to be called later, after they have told you
-                a day and time. Calls are only allowed between 10 AM and 7 PM India time.
+                a day and time. Calls are only allowed within the campaign's calling hours (India time).
 
                 Args:
                     callback_date: The day in YYYY-MM-DD format.
@@ -1404,9 +1404,10 @@ class ModularSalesBot:
         if outbound_record and outbound_record.get("call_sid"):
             try:
                 from core import auto_dialer
-                callback_ready = await auto_dialer.is_auto_dialer_call(outbound_record.get("call_sid"))
+                _cb_guidance = await auto_dialer.callback_guidance_for_call(outbound_record.get("call_sid"))
+                callback_ready = bool(_cb_guidance)
                 if callback_ready:
-                    system_instruction += auto_dialer.callback_guidance()
+                    system_instruction += _cb_guidance
                     logger.info(f"📞 Callback tool enabled for auto-redial call {call_id}.")
             except Exception as _cb_err:
                 logger.error(f"⚠️ Auto-redial callback check failed for call {call_id}: {_cb_err}")
