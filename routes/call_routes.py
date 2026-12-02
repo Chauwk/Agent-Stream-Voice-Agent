@@ -124,6 +124,7 @@ class CampaignCallDetail(BaseModel):
     status: Optional[str] = Field(None, json_schema_extra={"example": "completed"})
     duration: Optional[int] = Field(None, json_schema_extra={"example": 45})
     timestamp: Optional[float] = Field(None, json_schema_extra={"example": 1785228102.8})
+    voicemail: Optional[bool] = Field(None, json_schema_extra={"example": False})
 
 class CampaignSummary(BaseModel):
     campaign_id: str = Field(..., json_schema_extra={"example": "cmp_20260731_a1b2c3d4"})

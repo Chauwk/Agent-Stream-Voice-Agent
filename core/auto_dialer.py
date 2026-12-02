@@ -76,7 +76,7 @@ VOICEMAIL_PHRASES = (
     # Hindi (spoken / Devanagari) operator messages
     "pahunch se bahar", "jis number", "switch off hai", "uplabdh nahi", "पहुंच से बाहर", "जिस नंबर",
     "स्विच ऑफ", "संदेश रिकॉर्ड",
-)
+) 
 
 
 def looks_like_voicemail(text: Any) -> bool:
@@ -86,7 +86,9 @@ def looks_like_voicemail(text: Any) -> bool:
 TICK_SECONDS = 60
 MAX_CALLS_PER_TICK = 20
 SECONDS_BETWEEN_CALLS = 3
-STUCK_AFTER_MINUTES = 20  # ask the provider for the result after this long
+# Exotel's status callback does not always reach this server, so the result of every
+# auto-redial call still "calling" is fetched from Exotel about once a minute.
+STATUS_CHECK_EVERY_SECONDS = 60
 GIVE_UP_AFTER_MINUTES = 120  # still nothing -> treat the call as failed
 
 # contact statuses
@@ -552,11 +554,18 @@ async def on_call_outcome(call_sid: Optional[str], outcome: Optional[str], durat
 
 
 async def mark_voicemail(call_sid: Optional[str]) -> bool:
-    """The AI heard voicemail / a network recording on this auto-redial call: count it as not answered.
+    """The AI heard voicemail / a network recording on this outbound call.
+    Every outbound call: the call record gets voicemail=True (shown as "Not Responded - Voicemail";
+    its Exotel status is left as it is). Auto-redial calls: also counted as not answered.
     Returns True when the call belongs to an auto-redial campaign."""
     db = _db()
     if db is None or not call_sid:
         return False
+    try:
+        await db["outbound_calls"].update_one(
+            {"call_sid": call_sid}, {"$set": {"voicemail": True, "voicemail_detected_at": _now()}})
+    except Exception as e:
+        logger.error(f"⚠️ [AutoDialer] could not flag voicemail on call {call_sid}: {e}")
     contact = await db["auto_dialer_contacts"].find_one({"attempts.call_sid": call_sid})
     if not contact:
         return False
@@ -767,7 +776,7 @@ async def _place_call(contact: Dict[str, Any], callback: Optional[Dict[str, Any]
 
 
 async def _recheck_stuck_calls() -> None:
-    """Calls whose result never arrived: ask the provider, or give up after a while."""
+    """Calls whose result has not arrived: ask Exotel (about once a minute), or give up after a while."""
     from controllers import call_controller
 
     db = _db()
@@ -775,7 +784,7 @@ async def _recheck_stuck_calls() -> None:
         return
     now = _now()
     cursor = db["auto_dialer_contacts"].find(
-        {"status": CALLING, "updated_at": {"$lte": now - timedelta(minutes=STUCK_AFTER_MINUTES)}}
+        {"status": CALLING, "updated_at": {"$lte": now - timedelta(seconds=STATUS_CHECK_EVERY_SECONDS)}}
     ).limit(50)
     async for contact in cursor:
         last = (contact.get("attempts") or [{}])[-1]
@@ -800,7 +809,7 @@ async def _recheck_stuck_calls() -> None:
             await _mark_callback_result(sid, "failed")
             await _decide(contact["_id"], "failed")
             continue
-        # look again after another STUCK_AFTER_MINUTES
+        # look again in about a minute
         await db["auto_dialer_contacts"].update_one({"_id": contact["_id"]}, {"$set": {"updated_at": now}})
 
 

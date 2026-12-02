@@ -1429,7 +1429,7 @@ class ModularSalesBot:
             "get_available_slots_tool": get_available_slots,
             "book_appointment_tool": book_appointment,
             "schedule_callback_tool": schedule_callback if callback_ready else None,
-            "auto_dialer_call": callback_ready,  # auto-redial campaign call (voicemail check below)
+            "auto_dialer_call": callback_ready,  # auto-redial campaign call
             "healthcare_access": healthcare_access,
             "appt_enterprise_id": appt_enterprise_id,
             "appt_toolkit": appt_toolkit,
@@ -1834,8 +1834,8 @@ class ModularSalesBot:
                             session_state["consecutive_silence_frames"] = 20
                             session_state["local_user_speaking"] = False
                             
-                            # Auto-redial calls: voicemail / a network recording answered -> count it as
-                            # not answered (so it is redialed) and hang up instead of talking to it.
+                            # Outbound calls: voicemail / a network recording answered -> stop the bot and
+                            # hang up instead of talking to it (auto-redial calls are then redialed).
                             if self._auto_dialer_voicemail(call_id, session_state, transcript):
                                 pass
                             else:
@@ -2774,9 +2774,11 @@ class ModularSalesBot:
         logger.info(f"🧹 Cleanup complete for call: {call_id}")
 
     def _auto_dialer_voicemail(self, call_id: str, session_state: dict, transcript: str) -> bool:
-        """True when an auto-redial call reached voicemail; marks it and hangs up (in the background)."""
-        if not session_state.get("auto_dialer_call") or session_state.get("voicemail_detected"):
-            return bool(session_state.get("voicemail_detected"))
+        """True when an outbound call reached voicemail; marks it and hangs up (in the background)."""
+        if session_state.get("voicemail_detected"):
+            return True
+        if session_state.get("direction") != "outbound" or not session_state.get("outbound_call_sid"):
+            return False  # inbound calls are never checked
         try:
             from core import auto_dialer
             started = session_state.get("start_time") or time.time()
@@ -2785,7 +2787,7 @@ class ModularSalesBot:
             if not auto_dialer.looks_like_voicemail(transcript):
                 return False
             session_state["voicemail_detected"] = True
-            logger.info(f"📭 Voicemail detected on auto-redial call {call_id}: '{transcript}'. Hanging up.")
+            logger.info(f"📭 Voicemail detected on outbound call {call_id}: '{transcript}'. Hanging up.")
 
             async def _finish():
                 try:

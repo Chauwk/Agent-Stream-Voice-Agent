@@ -488,7 +488,8 @@ async def fetch_campaign_data(
                 "customer_name": doc.get("customer_name"),
                 "status": status,
                 "duration": doc.get("duration"),
-                "timestamp": ts
+                "timestamp": ts,
+                "voicemail": bool(doc.get("voicemail")),
             })
 
         campaign_list = list(campaigns_map.values())
