@@ -68,7 +68,8 @@ VOICEMAIL_LISTEN_SECONDS = 45
 VOICEMAIL_PHRASES = (
     "record your message", "recording your message", "please record", "after the tone", "after the beep",
     "at the tone", "leave a message", "leave your message", "voicemail", "voice mail", "mailbox",
-    "finished recording", "you may hang up", "is not answering", "please try again later", "try after some time",
+    "finished recording", "when you have finished", "you may hang up", "is not answering", "please try again later",
+    "try after some time",
     "switched off", "not reachable", "out of coverage", "out of network", "currently unavailable",
     "you are calling is busy", "you have called is busy", "you are calling is not available",
     "you have called is not available", "you have dialled", "you have dialed", "does not exist",

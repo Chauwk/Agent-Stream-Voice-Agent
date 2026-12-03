@@ -125,6 +125,8 @@ class CampaignCallDetail(BaseModel):
     duration: Optional[int] = Field(None, json_schema_extra={"example": 45})
     timestamp: Optional[float] = Field(None, json_schema_extra={"example": 1785228102.8})
     voicemail: Optional[bool] = Field(None, json_schema_extra={"example": False})
+    recordingUrl: Optional[str] = Field(None, description="Play link of the call recording (short-lived)")
+    recordingDownloadUrl: Optional[str] = Field(None, description="Download link of the call recording (short-lived)")
 
 class CampaignSummary(BaseModel):
     campaign_id: str = Field(..., json_schema_extra={"example": "cmp_20260731_a1b2c3d4"})

@@ -491,6 +491,13 @@ async def fetch_campaign_data(
         campaign_list = list(campaigns_map.values())
         campaign_list.sort(key=lambda c: c["latest_call_timestamp"], reverse=True)
 
+        # Recording of each call (core/call_recorder.py saves it with the call's Exotel sid)
+        try:
+            from core.call_recorder import attach_call_recordings
+            await attach_call_recordings([call for cmp in campaign_list for call in cmp["calls"]])
+        except Exception as rec_err:
+            logger.warning(f"⚠️ [CallController] could not attach recordings: {rec_err}")
+
         return {
             "success": True,
             "enterprise_id": enterprise_id,

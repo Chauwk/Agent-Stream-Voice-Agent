@@ -129,6 +129,84 @@ def build_wav(pcm: bytes) -> bytes:
     return buf.getvalue()
 
 
+# ---- customer's voice from the caller's name (older calls only) ------------------------------
+UNKNOWN_NAMES = {"", "unknown", "customer", "not provided", "test user", "user", "n/a", "na", "-", "caller", "lead"}
+FEMALE_NAMES = {
+    "asha", "priya", "neha", "pooja", "puja", "anjali", "kavya", "kavitha", "lakshmi", "laxmi", "sita", "geeta", "gita",
+    "sunita", "anita", "rekha", "radha", "divya", "swathi", "swati", "sneha", "shreya", "deepika", "meena", "meera",
+    "nisha", "ritu", "riya", "simran", "pallavi", "bhavana", "bhavya", "sravani", "sravanthi", "keerthi", "harika",
+    "sushma", "padma", "jyothi", "jyoti", "vani", "madhuri", "sowmya", "soumya", "ramya", "anusha", "manasa", "mounika",
+    "shruti", "sruthi", "nandini", "aishwarya", "preethi", "preeti", "usha", "uma", "savitri", "fatima", "ayesha",
+}
+MALE_NAMES = {
+    "abhishek", "abhisheik", "rahul", "rohan", "amit", "ravi", "raju", "ramesh", "suresh", "mahesh", "rajesh", "ganesh",
+    "venkat", "venkatesh", "srinivas", "krishna", "kiran", "arjun", "vijay", "ajay", "sanjay", "anil", "sunil", "manoj",
+    "prakash", "naveen", "praveen", "sandeep", "pradeep", "deepak", "vikram", "karthik", "kartik", "harish", "girish",
+    "satish", "nitin", "sachin", "varun", "tarun", "arun", "kumar", "mohan", "sai", "naresh", "dinesh", "rakesh",
+    "mohammed", "mohammad", "imran", "salman", "akash", "aakash", "vivek", "gaurav", "saurabh", "ankit", "rohit",
+}
+_gender_cache: Dict[str, str] = {}
+
+
+def first_name(name: Any) -> str:
+    n = re.sub(r"[^a-z\s]", " ", str(name or "").lower()).split()
+    n = [w for w in n if w not in ("mr", "mrs", "ms", "miss", "dr", "shri", "sri", "smt")]
+    return n[0] if n else ""
+
+
+async def _ai_gender(first: str) -> str:
+    """Asks the AI model for a name's gender (male / female / unknown)."""
+    from google import genai
+    from config import Config
+    import os
+    key_file = next((f for f in ("project-gcp-key.json", "/app/project-gcp-key.json") if os.path.exists(f)), None)
+    if Config.GEMINI_API_KEY:
+        client = genai.Client(api_key=Config.GEMINI_API_KEY)
+    elif key_file:
+        import json as _json
+        from google.oauth2 import service_account
+        creds = service_account.Credentials.from_service_account_file(
+            key_file, scopes=["https://www.googleapis.com/auth/cloud-platform"])
+        client = genai.Client(vertexai=True, project=_json.load(open(key_file))["project_id"],
+                              location="asia-south1", credentials=creds)
+    else:
+        return ""
+    r = await asyncio.wait_for(client.aio.models.generate_content(
+        model=Config.GEMINI_MODEL,
+        contents=(f'Is the first name "{first}" (most likely an Indian name) usually male or female? '
+                  "Answer with one word: male, female or unknown.")), timeout=8)
+    word = (getattr(r, "text", "") or "").strip().lower()
+    return "male" if word.startswith("male") else "female" if word.startswith("female") else ""
+
+
+async def guess_gender(name: Any) -> str:
+    """'male', 'female' or '' (unknown) for the caller's name. Unknown keeps the female voice."""
+    if str(name or "").strip().lower() in UNKNOWN_NAMES:
+        return ""
+    first = first_name(name)
+    if not first or first in UNKNOWN_NAMES:
+        return ""
+    if first in MALE_NAMES:
+        return "male"
+    if first in FEMALE_NAMES:
+        return "female"
+    if first not in _gender_cache:
+        try:
+            _gender_cache[first] = await _ai_gender(first)
+        except Exception as e:
+            logger.warning(f"⚠️ [TranscriptAudio] could not guess gender of '{first}': {e}")
+            return ""
+    return _gender_cache[first]
+
+
+def _caller_name(details: Dict[str, Any]) -> str:
+    for k in ("name", "customer_name", "lead_name", "outbound_customer_name"):
+        v = details.get(k)
+        if v and str(v).strip().lower() not in UNKNOWN_NAMES:
+            return str(v)
+    return ""
+
+
 MALE_CUSTOMER_VOICES = ("rahul", "rohan")
 FEMALE_CUSTOMER_VOICES = ("priya", "neha")
 
@@ -209,6 +287,10 @@ async def recreated_audio(conversation_id: str, transcript: List[Dict[str, Any]]
     name = f"call-{cid}"  # same file name as a real recording
     async with _lock(cid):
         done = await db[COLLECTION].find_one({"conversation_id": cid})
+        by_name = "" if customer_gender else await guess_gender(_caller_name(details))
+        if (done and done.get("s3_key") and not remake and not customer_gender and not done.get("voice_rule")
+                and by_name == "male" and done.get("customer_voice") in FEMALE_CUSTOMER_VOICES):
+            remake = True  # made earlier with the default female voice, but the caller is a man
         if done and done.get("s3_key") and not remake:
             return {**_links(s3, bucket, done["s3_key"], name), "lines": done.get("lines"),
                     "seconds": done.get("seconds"), "recreated": True}
@@ -218,7 +300,7 @@ async def recreated_audio(conversation_id: str, transcript: List[Dict[str, Any]]
         lines = spoken_lines(transcript)
         if not lines:
             raise ValueError("This call has no transcript to convert.")
-        bot_voice, customer_voice, code = voices(await _agent_config(details), customer_gender)
+        bot_voice, customer_voice, code = voices(await _agent_config(details), customer_gender or by_name)
         if client is None:
             from config import Config
             from sarvamai import AsyncSarvamAI
@@ -251,6 +333,7 @@ async def recreated_audio(conversation_id: str, transcript: List[Dict[str, Any]]
             {"conversation_id": cid},
             {"$set": {"conversation_id": cid, "s3_key": key, "lines": len(lines), "seconds": seconds,
                       "bot_voice": bot_voice, "customer_voice": customer_voice, "language": code,
+                      "voice_rule": "manual" if customer_gender else "by_name",
                       "created_at": datetime.now(timezone.utc)}},
             upsert=True,
         )

@@ -184,3 +184,27 @@ async def attach_recording_links(leads: Iterable[Dict[str, Any]]) -> None:
                 r.update(_links(s3, bucket, key, f"call-{r['conversationId']}"))
     except Exception as e:
         logger.warning(f"⚠️ [Recording] could not attach links: {e}")
+
+
+async def attach_call_recordings(calls: Iterable[Dict[str, Any]]) -> None:
+    """Campaign results: adds recordingUrl / recordingDownloadUrl to calls (matched by call_sid)
+    that have a saved recording. Calls without one are left as they are."""
+    rows: List[Dict[str, Any]] = [c for c in calls if c.get("call_sid")]
+    if not rows:
+        return
+    s3, bucket = _s3()
+    db = _db()
+    if s3 is None or db is None or not bucket:
+        return
+    sids = list({str(r["call_sid"]) for r in rows})
+    found: Dict[str, str] = {}
+    async for doc in db[COLLECTION].find(
+            {"$or": [{"outbound_call_sid": {"$in": sids}}, {"call_id": {"$in": sids}}]},
+            {"call_id": 1, "outbound_call_sid": 1, "s3_key": 1}):
+        for k in (doc.get("outbound_call_sid"), doc.get("call_id")):
+            if k and doc.get("s3_key"):
+                found[str(k)] = doc["s3_key"]
+    for r in rows:
+        key = found.get(str(r["call_sid"]))
+        if key:
+            r.update(_links(s3, bucket, key, f"call-{r['call_sid']}"))
