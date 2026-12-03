@@ -436,6 +436,35 @@ async def get_crm_call_transcript(
     )
 
 
+@router.post(
+    "/agents/conversations/{conversationId}/recreated-audio",
+    status_code=status.HTTP_200_OK,
+    summary="Re-created audio of a call from its transcript",
+    description=(
+        "For calls made before call recording existed: speaks the transcript again with "
+        "text-to-speech (agent's voice + a customer voice) and returns play/download links. "
+        "NOT the original call. Made once per call, then reused."
+    ),
+)
+async def get_recreated_call_audio(
+    conversationId: str = Path(..., description="The conversation ID of the call"),
+    enterprise_id: Optional[str] = Query(None, description="Enterprise ID query parameter"),
+    x_enterprise_id: Optional[str] = Header(None, alias="x-enterprise-id", description="Enterprise ID header")
+):
+    data = await get_crm_call_transcript(conversationId=conversationId, enterprise_id=enterprise_id,
+                                         x_enterprise_id=x_enterprise_id)
+    try:
+        from core.transcript_audio import recreated_audio
+        result = await recreated_audio(conversationId, data.get("transcript") or [], data.get("call_details") or {})
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"success": False, "message": str(e)})
+    except Exception as e:
+        logger.error(f"❌ Re-created audio failed for {conversationId}: {e}")
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
+                            detail={"success": False, "message": "Could not create the audio right now. Please try again."})
+    return {"success": True, "conversationId": conversationId, **result}
+
+
 @router.get(
     "/agents/{agentId}/metrics",
     status_code=status.HTTP_200_OK,
