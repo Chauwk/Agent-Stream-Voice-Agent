@@ -260,16 +260,12 @@ async def fetch_call_status(call_sid: str) -> Dict[str, Any]:
                 "error": f"Call SID '{call_sid}' could not be retrieved from Telephony Service or local records."
             }
             
-        # Update local cache record
-        if call_sid not in _call_records_cache:
-            _call_records_cache[call_sid] = {
-                "call_sid": call_sid,
-                "phone_number": status_info.get("To"),
-                "customer_name": "Unknown",
-                "context": {}
-            }
-        
-        _call_records_cache[call_sid]["status"] = status_info.get("Status", "unknown")
+        # Update the local cache record only if this server placed the call. Do NOT add new
+        # entries here: Exotel's "To" is the agent's own virtual number, and an entry with that
+        # number made every later INBOUND call to the agent look like an outbound call
+        # (the bot's outbound-call detection matches cache entries by phone number).
+        if call_sid in _call_records_cache:
+            _call_records_cache[call_sid]["status"] = status_info.get("Status", "unknown")
         
         # Update status in MongoDB outbound_calls collection
         try:

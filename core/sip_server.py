@@ -48,6 +48,7 @@ class SIPCallState:
     sample_rate: int = 16000
     rtp_port: int = 0
     is_playing: bool = False      # Track if currently playing (jitter pre-buffering active)
+    recorder: Optional[Any] = None  # core.call_recorder.CallRecorder (call recording), None when off
 
 class OpenAIAudioPort(AudioMediaPortBase):
     """Custom AudioMediaPort subclass that captures raw audio from PJSIP and routes to OpenAI"""
@@ -67,6 +68,8 @@ class OpenAIAudioPort(AudioMediaPortBase):
                 logger.info(f"DEBUG: onFrameReceived called {self._rx_count} times for call {self.call_id}")
 
             call_state = self.sip_server.sip_calls.get(self.call_id)
+            if call_state and call_state.recorder is not None:
+                call_state.recorder.add_caller(bytes(frame.buf))  # call recording (caller side)
             if call_state and call_state.openai_connected:
                 # Get the raw PCM16 bytes from the SWIG ByteVector
                 audio_data = bytes(frame.buf)
@@ -103,6 +106,8 @@ class OpenAIAudioPort(AudioMediaPortBase):
                         # Provide comfort silence while buffering
                         frame.buf[:] = b"\x00" * req_size
                         frame.type = pj.PJMEDIA_FRAME_TYPE_AUDIO
+                        if call_state.recorder is not None:
+                            call_state.recorder.add_bot(b"\x00" * req_size)
                         return
                 
                 # Retrieve frame chunk from playout buffer
@@ -117,11 +122,15 @@ class OpenAIAudioPort(AudioMediaPortBase):
                     
                 frame.buf[:] = chunk
                 frame.type = pj.PJMEDIA_FRAME_TYPE_AUDIO
+                if call_state.recorder is not None:
+                    call_state.recorder.add_bot(chunk)  # call recording (bot side)
             else:
                 # Provide comfort silence
                 silence = b"\x00" * frame.size
                 frame.buf[:] = silence
                 frame.type = pj.PJMEDIA_FRAME_TYPE_AUDIO
+                if call_state and call_state.recorder is not None:
+                    call_state.recorder.add_bot(silence)
         except Exception as e:
             logger.error(f"❌ Error in onFrameRequested: {e}")
 
@@ -213,6 +222,12 @@ class MyCall(CallBase):
                         sample_rate=16000,
                         openai_connected=False
                     )
+                    try:
+                        from core.call_recorder import CallRecorder, recording_enabled
+                        if recording_enabled():
+                            call_state.recorder = CallRecorder()
+                    except Exception as rec_err:
+                        logger.warning(f"⚠️ Call recording not started for {self.sip_call_id}: {rec_err}")
                     self.sip_server.sip_calls[self.sip_call_id] = call_state
                     
                     # Store call instance in server mapping
@@ -584,6 +599,22 @@ class SIPServer:
             if call_id in self.sip_calls:
                 call_state = self.sip_calls[call_id]
                 
+                # Call recording: note the call's details before the bot session is cleared
+                recorder, call_state.recorder = call_state.recorder, None
+                rec_meta = {}
+                if recorder is not None:
+                    for bot in (getattr(self, "modular_bot", None), self.openai_bot):
+                        sess = (getattr(bot, "connections", None) or {}).get(call_id) if bot else None
+                        if sess:
+                            ac = sess.get("agent_config") or {}
+                            rec_meta = {
+                                "outbound_call_sid": sess.get("outbound_call_sid"),
+                                "direction": sess.get("direction"),
+                                "agent_id": ac.get("agentId") or ac.get("_id"),
+                                "enterprise_id": ac.get("enterpriseId") or ac.get("enterprise"),
+                            }
+                            break
+
                 # Disconnect from OpenAI
                 if call_state.openai_connected and self.openai_bot:
                     await self.openai_bot.cleanup_connections(call_id)
@@ -593,6 +624,14 @@ class SIPServer:
                 
                 duration = time.time() - call_state.start_time
                 logger.info(f"🧹 Cleaned up SIP call {call_id} (duration: {duration:.1f}s)")
+
+                if recorder is not None:
+                    try:
+                        from core.call_recorder import save_recording
+                        meta = {k: (str(v) if v is not None else None) for k, v in rec_meta.items() if k != "outbound_call_sid"}
+                        asyncio.create_task(save_recording(call_id, recorder, rec_meta.get("outbound_call_sid"), meta))
+                    except Exception as rec_err:
+                        logger.error(f"❌ Could not start saving the recording of {call_id}: {rec_err}")
             else:
                 logger.info(f"🧹 Cleaned up SIP call reference {call_id} (no active media session)")
         except Exception as e:

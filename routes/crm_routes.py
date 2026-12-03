@@ -260,6 +260,13 @@ async def get_crm_agent_leads(
     total_count = len(all_leads)
     skip = (page - 1) * limit
     paginated_leads = all_leads[skip : skip + limit]
+
+    # Call recordings saved by the voice server (core/call_recorder.py): play + download links
+    try:
+        from core.call_recorder import attach_recording_links
+        await attach_recording_links(paginated_leads)
+    except Exception as rec_err:
+        logger.warning(f"Could not attach call recordings: {rec_err}")
     
     return {
         "success": True,
