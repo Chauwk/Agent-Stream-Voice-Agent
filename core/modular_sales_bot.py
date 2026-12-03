@@ -1879,15 +1879,24 @@ class ModularSalesBot:
                 prompt = await llm_queue.get()
                 session_state = self.connections[call_id]
                 # If we are awaiting hang‑up confirmation, treat affirmative replies as confirmation
-                if session_state.get("awaiting_hangup_confirmation"):
-                    confirm_keywords = ["yes", "yeah", "yep", "sure", "confirm", "ok", "okay", "affirmative"]
-                    if any(word in prompt.lower() for word in confirm_keywords):
+                if session_state.get("awaiting_hangup_confirmation") and not prompt.startswith("System:"):
+                    # Only a short reply with a whole confirm word ends the call ("yes", "ok bye").
+                    # Anything else means the customer kept talking: cancel the pending hang-up.
+                    # (Before: any later sentence containing "ok"/"yes"/"sure" - even inside a word
+                    # like "outlook" or "book" - hung up the call minutes later.)
+                    import re as _re
+                    words = _re.findall(r"[a-z']+", prompt.lower())
+                    confirm_words = {"yes", "yeah", "yep", "sure", "confirm", "ok", "okay", "affirmative", "bye", "goodbye"}
+                    deny_words = {"no", "not", "don't", "dont", "wait", "but"}
+                    if words and len(words) <= 5 and any(w in confirm_words for w in words) and not any(w in deny_words for w in words):
                         logger.info(f"✅ User confirmed hang‑up with phrase: '{prompt}'")
                         # Directly invoke end_call to finalize hang‑up
                         await session_state["end_call_tool"]()
                         # Mark the prompt as handled and continue loop
                         llm_queue.task_done()
                         continue
+                    session_state["awaiting_hangup_confirmation"] = False
+                    logger.info(f"↩️ Hang-up not confirmed ('{prompt}'); staying on the call for call {call_id}")
                 logger.info(f"🧠 Querying Gemini LLM with: '{prompt}'")
                 session_state["is_llm_generating"] = True
                 # Reset silence counter on real user queries so intimations restart cleanly after each response
@@ -1932,7 +1941,12 @@ class ModularSalesBot:
                     except Exception as rag_err:
                         logger.warning(f"⚠️ Dynamic RAG lookup skipped: {rag_err}")
 
-                user_prompt_text = f"{prompt}{kb_context_addon}"
+                # The customer's words go into the history; the knowledge-base snippets are given
+                # to the model for THIS turn only (system instruction below). Before, they were
+                # stored in the history, so every request carried old snippets (slower replies)
+                # and transcripts showed KB text as if the customer had said it.
+                user_prompt_text = prompt
+                turn_kb_context = kb_context_addon
                 
                 # Append user prompt to manual history list
                 from google.genai import types
@@ -1969,9 +1983,13 @@ class ModularSalesBot:
                                     system_instruction=system_instruction + (
                                         session_state["appt_toolkit"].state_prompt()
                                         if session_state.get("appt_toolkit") else ""
-                                    ),
+                                    ) + (turn_kb_context or ""),
                                     tools=[t for t in [end_call, query_knowledge_base, send_email, schedule_meeting, send_whatsapp, find_doctors, get_available_slots, book_appointment, schedule_callback] if t is not None],
-                                    safety_settings=safety_settings
+                                    safety_settings=safety_settings,
+                                    # Phone calls need fast replies: no "thinking" step before answering
+                                    # (Gemini 2.5 thinks by default, which delays the first word).
+                                    **({"thinking_config": types.ThinkingConfig(thinking_budget=0)}
+                                       if "2.5" in str(Config.GEMINI_MODEL) and "pro" not in str(Config.GEMINI_MODEL).lower() else {})
                                 )
                             )
                             current_sentence = ""
