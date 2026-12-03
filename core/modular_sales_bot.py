@@ -639,6 +639,7 @@ class ModularSalesBot:
 
             # Check MongoDB outbound_calls collection
             from core.mongo_manager import mongo_db
+            mongo_checked = False
             if mongo_db.client is not None:
                 try:
                     db = mongo_db.client.get_default_database()
@@ -652,34 +653,16 @@ class ModularSalesBot:
                     # would otherwise make an actively-ringing/just-answered call invisible to
                     # outbound detection. Recency (tight time window) is a safe-enough signal on
                     # its own for identifying "this is the leg we just triggered."
-                    cursor = outbound_calls_coll.find({
-                        "timestamp": {"$gt": now_ts - 600}
-                    }).sort("timestamp", -1)
-
-                    candidates = []
-                    async for record in cursor:
-                        candidates.append(record)
-                        record_phone = record.get("phone_number", "")
-                        clean_record = "".join(filter(str.isdigit, str(record_phone)))[-10:]
-                        if clean_record and (clean_record == clean_from or clean_record == clean_to):
-                            outbound_record = record
-                            logger.info(f"📞 MongoDB Phone Match! Detected OUTBOUND call to customer: '{record.get('customer_name')}' (phone: {record_phone})")
-                            break
-
-                    # Fallback: match most recent call within 180 seconds if number format differed
-                    if not outbound_record and candidates:
-                        for cand in candidates:
-                            cand_ts = cand.get("timestamp", 0)
-                            if (now_ts - cand_ts) <= 180:
-                                outbound_record = cand
-                                logger.info(f"📞 MongoDB Recent Match! Detected OUTBOUND call to customer: '{cand.get('customer_name')}' (agent: {cand.get('agent_id')})")
-                                break
+                    outbound_record = await self._match_outbound_record(
+                        outbound_calls_coll, call_id, clean_from, clean_to, now_ts)
+                    mongo_checked = True
 
                 except Exception as db_err:
                     logger.error(f"⚠️ Failed to query outbound_calls collection from MongoDB: {db_err}")
 
-            # Fallback to in-memory _call_records_cache if MongoDB did not resolve
-            if not outbound_record:
+            # Fallback to in-memory _call_records_cache only when MongoDB could not be checked
+            # (when it was checked, "no match" means an incoming call or every call is taken).
+            if not outbound_record and not mongo_checked:
                 from controllers.call_controller import _call_records_cache
                 for call_sid, record in _call_records_cache.items():
                     record_phone = record.get("phone_number", "")
@@ -2800,6 +2783,86 @@ class ModularSalesBot:
         except Exception as vm_err:
             logger.error(f"⚠️ Voicemail check failed for call {call_id}: {vm_err}")
             return False
+
+    async def _match_outbound_record(self, outbound_calls_coll, call_id: str, clean_from: str, clean_to: str,
+                                     now_ts: float):
+        """The outgoing (Exotel) call this conversation belongs to, or None (incoming call).
+        Phone match first; else a free outgoing call placed in the last 180 seconds. The record is
+        taken (linked_call_id), so one Exotel call is linked to one conversation only."""
+        outbound_record = None
+        cursor = outbound_calls_coll.find({
+            "timestamp": {"$gt": now_ts - 600}
+        }).sort("timestamp", -1)
+
+        candidates = []
+        async for record in cursor:
+            candidates.append(record)
+            if record.get("linked_call_id"):
+                continue  # already linked to another conversation
+            record_phone = record.get("phone_number", "")
+            clean_record = "".join(filter(str.isdigit, str(record_phone)))[-10:]
+            if clean_record and (clean_record == clean_from or clean_record == clean_to):
+                outbound_record = record
+                logger.info(f"📞 MongoDB Phone Match! Detected OUTBOUND call to customer: '{record.get('customer_name')}' (phone: {record_phone})")
+                break
+
+        # Fallback when the number is not usable (Exotel passes the agent's own number):
+        # an outgoing call placed in the last 180 seconds that no other conversation has
+        # taken yet. One Exotel call = one conversation, so calls placed at the same time
+        # no longer share one record; when several are free, Exotel says which one was
+        # just answered (only checked then, so single calls are not slowed down).
+        if not outbound_record and candidates:
+            free = [c for c in candidates
+                    if not c.get("linked_call_id") and (now_ts - c.get("timestamp", 0)) <= 180]
+            if len(free) > 1:
+                free = await self._order_by_answered(free)
+            for cand in free:
+                outbound_record = cand
+                logger.info(f"📞 MongoDB Recent Match! Detected OUTBOUND call to customer: '{cand.get('customer_name')}' (agent: {cand.get('agent_id')}, sid: {cand.get('call_sid')})")
+                break
+
+        # Take the record so a conversation starting at the same time picks another one
+        if outbound_record is not None and outbound_record.get("_id") is not None:
+            claimed = await outbound_calls_coll.update_one(
+                {"_id": outbound_record["_id"], "linked_call_id": {"$exists": False}},
+                {"$set": {"linked_call_id": call_id}},
+            )
+            if not claimed.modified_count:
+                # another conversation took it a moment ago: use the next free one
+                fresh = await outbound_calls_coll.find_one_and_update(
+                    {"timestamp": {"$gt": now_ts - 180}, "linked_call_id": {"$exists": False},
+                     "_id": {"$ne": outbound_record["_id"]}},
+                    {"$set": {"linked_call_id": call_id}},
+                    sort=[("timestamp", 1)],
+                )
+                if fresh:
+                    outbound_record = fresh
+                    logger.info(f"📞 Record already taken; using next free outbound call {fresh.get('call_sid')}")
+        return outbound_record
+
+    async def _order_by_answered(self, records: list) -> list:
+        """Several outgoing calls started together and are free: put the ones Exotel reports as
+        answered (in progress) first, then the rest oldest first. Never raises."""
+        try:
+            from core.exotel_outbound_api import ExotelOutboundAPI
+            api = ExotelOutboundAPI()
+
+            async def status_of(rec):
+                try:
+                    info = await asyncio.wait_for(api.get_call_status(rec.get("call_sid")), timeout=2.5)
+                    return str((info or {}).get("Status") or "").lower()
+                except Exception:
+                    return ""
+
+            statuses = await asyncio.gather(*(status_of(r) for r in records))
+            answered = {"in-progress", "in_progress", "answered"}
+            ranked = sorted(zip(records, statuses),
+                            key=lambda rs: (0 if rs[1] in answered else 1, rs[0].get("timestamp", 0)))
+            logger.info(f"📞 Several outbound calls started together: {[(r.get('call_sid'), st) for r, st in ranked]}")
+            return [r for r, _ in ranked]
+        except Exception as e:
+            logger.warning(f"⚠️ Could not ask Exotel which call was answered: {e}")
+            return sorted(records, key=lambda r: r.get("timestamp", 0))
 
     async def delayed_hangup(self, call_id: str, delay_seconds: float = 3.0):
         """Clean up and disconnect the SIP call after final speech has finished playing"""
