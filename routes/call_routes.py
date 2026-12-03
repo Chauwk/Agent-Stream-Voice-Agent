@@ -78,12 +78,12 @@ class OutboundCallRequest(BaseModel):
     window_start: Optional[str] = Field(
         None,
         example="10:00",
-        description="Auto-dialer: calling hours start, HH:MM India time (not before 08:00, default 10:00)."
+        description="Auto-dialer: calling hours start, HH:MM India time (not before 10:00, default 10:00)."
     )
     window_end: Optional[str] = Field(
         None,
         example="19:00",
-        description="Auto-dialer: calling hours end, HH:MM India time (not after 20:00, default 19:00)."
+        description="Auto-dialer: calling hours end, HH:MM India time (not after 21:00, default 19:00)."
     )
 
 class WebhookCallbackPayload(BaseModel):
@@ -505,8 +505,8 @@ async def trigger_bulk_calls(
     auto_redial: bool = Query(False, description="Auto-dialer: redial unanswered numbers within the campaign's calling hours"),
     retry_interval_minutes: Optional[int] = Query(None, description="Auto-dialer: minutes between calls (2-1440, default 180)"),
     max_attempts: Optional[int] = Query(None, description="Auto-dialer: maximum calls per number (1-10, default 4)"),
-    window_start: Optional[str] = Query(None, description="Auto-dialer: calling hours start HH:MM (not before 08:00, default 10:00)"),
-    window_end: Optional[str] = Query(None, description="Auto-dialer: calling hours end HH:MM (not after 20:00, default 19:00)")
+    window_start: Optional[str] = Query(None, description="Auto-dialer: calling hours start HH:MM (not before 10:00, default 10:00)"),
+    window_end: Optional[str] = Query(None, description="Auto-dialer: calling hours end HH:MM (not after 21:00, default 19:00)")
 ):
     filename = file.filename.lower()
     if not (filename.endswith('.csv') or filename.endswith('.xlsx')):

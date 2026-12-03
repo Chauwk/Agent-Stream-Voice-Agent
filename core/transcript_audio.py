@@ -129,14 +129,22 @@ def build_wav(pcm: bytes) -> bytes:
     return buf.getvalue()
 
 
-def voices(agent: Dict[str, Any]) -> Tuple[str, str, str]:
-    """(bot speaker, customer speaker, language code) for the agent."""
+MALE_CUSTOMER_VOICES = ("rahul", "rohan")
+FEMALE_CUSTOMER_VOICES = ("priya", "neha")
+
+
+def voices(agent: Dict[str, Any], customer_gender: str = "") -> Tuple[str, str, str]:
+    """(bot speaker, customer speaker, language code) for the agent. customer_gender: male | female."""
     try:
         from core.modular_sales_bot import sanitize_sarvam_speaker
         bot = sanitize_sarvam_speaker(agent.get("voiceId") or (agent.get("voiceConfiguration") or {}).get("voiceId"))
     except Exception:
         bot = "anushka"
-    customer = "rahul" if bot == "priya" else "priya"
+    pool = MALE_CUSTOMER_VOICES if str(customer_gender).lower() == "male" else FEMALE_CUSTOMER_VOICES
+    if not customer_gender:
+        customer = "rahul" if bot == "priya" else "priya"
+    else:
+        customer = pool[1] if pool[0] == bot else pool[0]  # always different from the agent's voice
     lang = agent.get("language") or ((agent.get("languages") or ["en"])[0])
     lang = str(lang or "en").strip()
     code = lang if "-" in lang else LANGUAGE_CODES.get(lang.lower()[:2], "en-IN")
@@ -190,7 +198,8 @@ def _links(s3, bucket: str, key: str, name: str) -> Dict[str, str]:
 
 
 async def recreated_audio(conversation_id: str, transcript: List[Dict[str, Any]],
-                          details: Dict[str, Any], client=None) -> Dict[str, Any]:
+                          details: Dict[str, Any], client=None, customer_gender: str = "",
+                          remake: bool = False) -> Dict[str, Any]:
     """Returns {audioUrl, downloadUrl, lines, seconds, recreated: True}; makes the file the first time."""
     cid = str(conversation_id).strip()
     s3, bucket = _s3()
@@ -200,7 +209,7 @@ async def recreated_audio(conversation_id: str, transcript: List[Dict[str, Any]]
     name = f"call-{cid}"  # same file name as a real recording
     async with _lock(cid):
         done = await db[COLLECTION].find_one({"conversation_id": cid})
-        if done and done.get("s3_key"):
+        if done and done.get("s3_key") and not remake:
             return {**_links(s3, bucket, done["s3_key"], name), "lines": done.get("lines"),
                     "seconds": done.get("seconds"), "recreated": True}
 
@@ -209,7 +218,7 @@ async def recreated_audio(conversation_id: str, transcript: List[Dict[str, Any]]
         lines = spoken_lines(transcript)
         if not lines:
             raise ValueError("This call has no transcript to convert.")
-        bot_voice, customer_voice, code = voices(await _agent_config(details))
+        bot_voice, customer_voice, code = voices(await _agent_config(details), customer_gender)
         if client is None:
             from config import Config
             from sarvamai import AsyncSarvamAI

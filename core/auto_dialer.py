@@ -9,7 +9,7 @@ Every other campaign works exactly as before.
                   campaign's interval. Max MAX_ATTEMPTS calls, the first call included.
                   Answered ("completed") -> stop.
 3. Calling hours  Set per campaign in the portal (default 10:00-19:00 India time), always inside
-                  8:00-20:00. Calls only START inside the hours; a time outside moves to the
+                  10:00-21:00. Calls only START inside the hours; a time outside moves to the
                   next allowed time (6 PM + 3 h -> next day start). A campaign started outside
                   its hours waits (queued) until the start time.
                   The gap between calls and the number of calls are also set per campaign.
@@ -47,8 +47,8 @@ logger = logging.getLogger(__name__)
 # ---- rules ------------------------------------------------------------------
 IST = timezone(timedelta(hours=5, minutes=30))  # India has no daylight saving
 # Calling hours are chosen per campaign, always inside these hard limits (minutes from midnight).
-EARLIEST_MINUTE = 8 * 60  # never before 8:00 AM
-LATEST_MINUTE = 20 * 60  # never after 8:00 PM
+EARLIEST_MINUTE = 10 * 60  # never before 10:00 AM
+LATEST_MINUTE = 21 * 60  # never after 9:00 PM
 MIN_WINDOW_MINUTES = 30
 DEFAULT_WINDOW = (10 * 60, 19 * 60)  # 10 AM - 7 PM
 MAX_ATTEMPTS = 4  # default
@@ -228,14 +228,14 @@ def make_settings(retry_interval_minutes: Any = None, max_attempts: Any = None,
     if start is None or end is None:
         raise ValueError("Calling hours must be times like 09:30.")
     if start < EARLIEST_MINUTE or end > LATEST_MINUTE:
-        raise ValueError("Calling hours must be between 8:00 AM and 8:00 PM.")
+        raise ValueError("Calling hours must be between 10:00 AM and 9:00 PM.")
     if end - start < MIN_WINDOW_MINUTES:
         raise ValueError("The calling end time must be at least 30 minutes after the start time.")
     return {"retry_interval_minutes": iv, "max_attempts": att, "window": (start, end)}
 
 
 def window_of(cmp: Optional[Dict[str, Any]]) -> Window:
-    """A campaign's calling hours (old campaigns: 10 AM - 7 PM), always inside 8 AM - 8 PM."""
+    """A campaign's calling hours (old campaigns: 10 AM - 7 PM), always inside 10 AM - 9 PM."""
     cmp = cmp or {}
     start, end = cmp.get("window_start_minute"), cmp.get("window_end_minute")
     if not isinstance(start, int) or not isinstance(end, int):
@@ -838,7 +838,7 @@ async def tick() -> None:
     await _recheck_stuck_calls()
     now = _now()
     if not in_window(now, (EARLIEST_MINUTE, LATEST_MINUTE)):
-        return  # outside 8 AM - 8 PM nobody is ever called
+        return  # outside 10 AM - 9 PM nobody is ever called
     placed = 0
     open_ids = await _campaigns_open_now(now)
     if not open_ids:

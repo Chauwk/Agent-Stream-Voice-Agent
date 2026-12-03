@@ -517,13 +517,18 @@ async def get_crm_call_transcript(
 async def get_recreated_call_audio(
     conversationId: str = Path(..., description="The conversation ID of the call"),
     enterprise_id: Optional[str] = Query(None, description="Enterprise ID query parameter"),
-    x_enterprise_id: Optional[str] = Header(None, alias="x-enterprise-id", description="Enterprise ID header")
+    x_enterprise_id: Optional[str] = Header(None, alias="x-enterprise-id", description="Enterprise ID header"),
+    customer_voice: Optional[str] = Query(None, description="Customer's voice: male or female (default female)"),
+    remake: bool = Query(False, description="Make the audio again (e.g. after changing the customer's voice)"),
 ):
     data = await get_crm_call_transcript(conversationId=conversationId, enterprise_id=enterprise_id,
                                          x_enterprise_id=x_enterprise_id)
     try:
         from core.transcript_audio import recreated_audio
-        result = await recreated_audio(conversationId, data.get("transcript") or [], data.get("call_details") or {})
+        gender = (customer_voice or "").strip().lower()
+        result = await recreated_audio(conversationId, data.get("transcript") or [], data.get("call_details") or {},
+                                       customer_gender=gender if gender in ("male", "female") else "",
+                                       remake=remake)
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"success": False, "message": str(e)})
     except Exception as e:
