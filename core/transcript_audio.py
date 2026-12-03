@@ -197,7 +197,7 @@ async def recreated_audio(conversation_id: str, transcript: List[Dict[str, Any]]
     db = _db()
     if s3 is None or db is None or not bucket:
         raise RuntimeError("Storage is not configured.")
-    name = f"call-{cid}-recreated"
+    name = f"call-{cid}"  # same file name as a real recording
     async with _lock(cid):
         done = await db[COLLECTION].find_one({"conversation_id": cid})
         if done and done.get("s3_key"):

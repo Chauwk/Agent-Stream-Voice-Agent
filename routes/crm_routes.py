@@ -143,12 +143,23 @@ async def get_crm_agent_leads(
     filt = {"$or": agent_clauses} if agent_clauses else {}
 
     leads_map = {}
+    # An outbound call is saved twice: the conversation (Agent_Stream_CallsLogs, keyed by the
+    # voice server's call_id, carrying outbound_call_sid) and Exotel's call record (outbound_calls,
+    # keyed by call_sid). Exotel sid -> [(row key, time)] lets the Exotel record join its
+    # conversation row instead of showing as a second row.
+    sid_to_rows: Dict[str, List[Any]] = {}
+    conv_rows: List[Any] = []  # (time, row key) of outbound conversation rows, for the fallback below
+    absorbed: set = set()  # conversation rows that already took their Exotel record
     target_collections = ["Agent_Stream_CallsLogs", "outbound_calls", "aiagentcallreports"]
     
     for coll_name in target_collections:
         try:
             cursor = db[coll_name].find(filt)
-            async for doc in cursor:
+            docs = [d async for d in cursor]
+            if coll_name == "outbound_calls":
+                # records linked to a conversation first, so the time fallback never takes their row
+                docs.sort(key=lambda d: 0 if str(d.get("call_sid") or "").split("@")[0].strip() in sid_to_rows else 1)
+            for doc in docs:
                 doc_id = str(doc["_id"])
                 if doc_id in leads_map:
                     continue
@@ -226,6 +237,30 @@ async def get_crm_agent_leads(
                     "campaignName": doc.get("campaign_name") or doc.get("context", {}).get("campaign_name"),
                 }
                 
+                # Exotel's record of a call whose conversation is already a row: join that row
+                # (closest in time, within 10 minutes - so a wrongly linked sid can't swallow it).
+                if coll_name == "outbound_calls" and call_key not in leads_map:
+                    linked = [(abs(row_ts - ts_val), key) for key, row_ts in sid_to_rows.get(call_key, [])
+                              if ts_val and row_ts and abs(row_ts - ts_val) <= 600]
+                    if linked:
+                        call_key = min(linked)[1]
+                    elif (ts_val and not clean_transcript(doc.get("transcript") or [])
+                          and str(status_str).lower() == "completed" and float(duration or 0) > 0):
+                        # Older calls whose conversation was linked to the wrong Exotel sid (fixed bug):
+                        # join the nearest outbound conversation row (within 5 minutes) that has not
+                        # taken an Exotel record yet, instead of showing a second "No recording" row.
+                        near = [(abs(t - ts_val), key) for t, key in conv_rows
+                                if key not in absorbed and abs(t - ts_val) <= 300]
+                        if near:
+                            call_key = min(near)[1]
+                    if call_key in leads_map:
+                        absorbed.add(call_key)
+
+                if coll_name != "outbound_calls" and doc.get("outbound_call_sid"):
+                    sid_to_rows.setdefault(str(doc["outbound_call_sid"]).strip(), []).append((call_key, ts_val))
+                if coll_name != "outbound_calls" and is_outbound and transcript and ts_val:
+                    conv_rows.append((ts_val, call_key))
+
                 if call_key in leads_map:
                     existing = leads_map[call_key]
                     if not existing.get("transcript") and transcript:
