@@ -345,6 +345,49 @@ async def get_crm_agent_leads(
     }
 
 
+
+_IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+
+
+def _epoch_ist(ts: Any) -> Optional[float]:
+    """Seconds since epoch; naive datetimes in call logs are India time."""
+    if isinstance(ts, (int, float)):
+        return float(ts)
+    if isinstance(ts, datetime.datetime):
+        return (ts if ts.tzinfo else ts.replace(tzinfo=_IST)).timestamp()
+    if isinstance(ts, str) and ts.strip():
+        try:
+            d = datetime.datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+            return (d if d.tzinfo else d.replace(tzinfo=_IST)).timestamp()
+        except Exception:
+            return None
+    return None
+
+
+async def _conversation_by_end_time(db, exo: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The conversation of an outgoing Exotel call: same agent, saved within 90 s of the call's end
+    (start + duration). None when the call has no duration or nothing fits."""
+    start = _epoch_ist(exo.get("timestamp"))
+    try:
+        dur = float(exo.get("duration") or 0)
+    except (TypeError, ValueError):
+        dur = 0.0
+    agent = exo.get("agent_id") or (exo.get("context") or {}).get("agent_id")
+    if not start or dur <= 0 or not agent:
+        return None
+    end = start + dur
+    agent_q = {"$or": [{"agentId": agent}, {"agent_id": agent}, {"agent_mongo_id": agent}]}
+    best, best_gap = None, None
+    for coll in ("Agent_Stream_CallsLogs", "aiagentcallreports"):
+        async for doc in db[coll].find(agent_q).sort("_id", -1).limit(200):
+            t = _epoch_ist(doc.get("timestamp"))
+            if t is None or not clean_transcript(doc.get("transcript", [])):
+                continue
+            gap = abs(t - end)
+            if gap <= 90 and (best_gap is None or gap < best_gap):
+                best, best_gap = doc, gap
+    return best
+
 @router.get(
     "/agents/conversations/{conversationId}/transcript",
     status_code=status.HTTP_200_OK,
@@ -378,6 +421,25 @@ async def get_crm_call_transcript(
 
     target_collections = ["Agent_Stream_CallsLogs", "outbound_calls", "aiagentcallreports"]
     logger.info(f"DEBUG TRANSCRIPT QUERY: {query}")
+
+    # An Exotel call id: find its conversation by END time. A conversation is saved when the call
+    # ends, so it is the one saved closest to (call start + call duration). This also corrects calls
+    # placed at the same moment, whose conversations were once linked to the wrong Exotel call.
+    try:
+        exo = await db["outbound_calls"].find_one({"call_sid": conversationId})
+        by_end = None
+        if exo:
+            linked = await db["Agent_Stream_CallsLogs"].count_documents({"outbound_call_sid": conversationId})
+            if linked != 1:  # none, or several (calls placed at the same moment): use end time
+                by_end = await _conversation_by_end_time(db, exo)
+        if by_end is not None:
+            safe_doc = bson_safe(dict(by_end))
+            safe_doc["_id"] = str(safe_doc["_id"])
+            safe_doc["transcript"] = clean_transcript(by_end.get("transcript", []))
+            return {"success": True, "conversationId": conversationId,
+                    "transcript": safe_doc["transcript"], "call_details": safe_doc}
+    except Exception as ex:
+        logger.warning(f"End-time transcript match failed for {conversationId}: {ex}")
     outbound_anchor = None  # remembers the outbound_calls doc if matched but transcript is empty
     _debug_fallback = None
     for coll_name in target_collections:
