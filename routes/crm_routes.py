@@ -175,6 +175,13 @@ async def get_crm_agent_leads(
                         ts_val = 0.0
                 elif isinstance(ts, datetime.datetime):
                     ts_val = ts.timestamp()
+
+                # Time used ONLY to pair a call's two records. Conversation logs store a naive
+                # datetime that is India time; .timestamp() above reads it as the server's zone
+                # (UTC), 5.5 h off from Exotel's epoch time, so read it as IST here.
+                link_ts = ts_val
+                if isinstance(ts, datetime.datetime) and ts.tzinfo is None:
+                    link_ts = ts.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30))).timestamp()
                     
                 if start_ts is not None and ts_val < start_ts:
                     continue
@@ -240,26 +247,26 @@ async def get_crm_agent_leads(
                 # Exotel's record of a call whose conversation is already a row: join that row
                 # (closest in time, within 10 minutes - so a wrongly linked sid can't swallow it).
                 if coll_name == "outbound_calls" and call_key not in leads_map:
-                    linked = [(abs(row_ts - ts_val), key) for key, row_ts in sid_to_rows.get(call_key, [])
-                              if ts_val and row_ts and abs(row_ts - ts_val) <= 600]
+                    linked = [(abs(row_ts - link_ts), key) for key, row_ts in sid_to_rows.get(call_key, [])
+                              if link_ts and row_ts and abs(row_ts - link_ts) <= 600]
                     if linked:
                         call_key = min(linked)[1]
-                    elif (ts_val and not clean_transcript(doc.get("transcript") or [])
+                    elif (link_ts and not clean_transcript(doc.get("transcript") or [])
                           and str(status_str).lower() == "completed" and float(duration or 0) > 0):
                         # Older calls whose conversation was linked to the wrong Exotel sid (fixed bug):
                         # join the nearest outbound conversation row (within 5 minutes) that has not
                         # taken an Exotel record yet, instead of showing a second "No recording" row.
-                        near = [(abs(t - ts_val), key) for t, key in conv_rows
-                                if key not in absorbed and abs(t - ts_val) <= 300]
+                        near = [(abs(t - link_ts), key) for t, key in conv_rows
+                                if key not in absorbed and abs(t - link_ts) <= 300]
                         if near:
                             call_key = min(near)[1]
                     if call_key in leads_map:
                         absorbed.add(call_key)
 
                 if coll_name != "outbound_calls" and doc.get("outbound_call_sid"):
-                    sid_to_rows.setdefault(str(doc["outbound_call_sid"]).strip(), []).append((call_key, ts_val))
-                if coll_name != "outbound_calls" and is_outbound and transcript and ts_val:
-                    conv_rows.append((ts_val, call_key))
+                    sid_to_rows.setdefault(str(doc["outbound_call_sid"]).strip(), []).append((call_key, link_ts))
+                if coll_name != "outbound_calls" and is_outbound and transcript and link_ts:
+                    conv_rows.append((link_ts, call_key))
 
                 if call_key in leads_map:
                     existing = leads_map[call_key]
