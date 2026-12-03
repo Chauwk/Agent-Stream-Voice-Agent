@@ -151,6 +151,18 @@ async def get_crm_agent_leads(
     conv_rows: List[Any] = []  # (time, row key) of outbound conversation rows, for the fallback below
     absorbed: set = set()  # conversation rows that already took their Exotel record
     target_collections = ["Agent_Stream_CallsLogs", "outbound_calls", "aiagentcallreports"]
+
+    # Exotel record times by call_sid: an incoming call that was wrongly saved as outbound (an old
+    # bug made the agent's own number match an earlier outgoing call) is linked to an Exotel record
+    # far away in time. A real outgoing conversation starts within minutes of its Exotel record.
+    exotel_ts: Dict[str, float] = {}
+    try:
+        async for o in db["outbound_calls"].find(filt, {"call_sid": 1, "timestamp": 1}):
+            if o.get("call_sid") and isinstance(o.get("timestamp"), (int, float)):
+                exotel_ts[str(o["call_sid"]).split("@")[0].strip()] = float(o["timestamp"])
+    except Exception as ex:
+        logger.warning(f"Could not read outbound call times: {ex}")
+    MISLINKED_AFTER_SECONDS = 30 * 60
     
     for coll_name in target_collections:
         try:
@@ -192,6 +204,10 @@ async def get_crm_agent_leads(
                 # (no "direction" field needed); everything else falls back to its own
                 # "direction" field, defaulting to inbound when absent.
                 is_outbound = coll_name == "outbound_calls" or str(doc.get("direction", "")).lower() == "outbound"
+                if is_outbound and coll_name != "outbound_calls" and doc.get("outbound_call_sid") and link_ts:
+                    linked_ts = exotel_ts.get(str(doc["outbound_call_sid"]).split("@")[0].strip())
+                    if linked_ts is not None and abs(link_ts - linked_ts) > MISLINKED_AFTER_SECONDS:
+                        is_outbound = False  # wrongly saved as outbound: it was an incoming call
                 if direction and direction.strip().lower() in ("inbound", "outbound"):
                     wants_outbound = direction.strip().lower() == "outbound"
                     if is_outbound != wants_outbound:
@@ -281,9 +297,19 @@ async def get_crm_agent_leads(
                     if not existing.get("phone") and phone:
                         existing["phone"] = phone
                 else:
+                    if coll_name == "outbound_calls":
+                        lead_entry["_exotel_only"] = True  # Exotel record with no conversation (yet)
                     leads_map[call_key] = lead_entry
         except Exception as ex:
             logger.warning(f"Error querying collection '{coll_name}' for leads: {ex}")
+
+    # Calls that never connected (Exotel record only: no conversation, no transcript, no audio)
+    # are not listed in Reports; every attempt still shows in the campaign's own results page.
+    for key in [k for k, v in leads_map.items()
+                if v.get("_exotel_only") and not v.get("transcript") and not v.get("recordingUrl")]:
+        del leads_map[key]
+    for v in leads_map.values():
+        v.pop("_exotel_only", None)
             
     all_leads = list(leads_map.values())
     
@@ -576,6 +602,15 @@ async def get_crm_agent_metrics(
     day_wise = {}  # date str (YYYY-MM-DD) -> { count, seconds, <business_interest>: count }
 
     target_collections = ["Agent_Stream_CallsLogs", "outbound_calls", "aiagentcallreports"]
+    # Same direction correction as the reports list: an incoming call wrongly saved as outbound is
+    # linked to an Exotel record more than 30 minutes away (see get_crm_agent_leads).
+    exotel_ts: Dict[str, float] = {}
+    try:
+        async for o in db["outbound_calls"].find(filt, {"call_sid": 1, "timestamp": 1}):
+            if o.get("call_sid") and isinstance(o.get("timestamp"), (int, float)):
+                exotel_ts[str(o["call_sid"]).split("@")[0].strip()] = float(o["timestamp"])
+    except Exception as ex:
+        logger.warning(f"Could not read outbound call times: {ex}")
     for coll_name in target_collections:
         try:
             cursor = db[coll_name].find(filt)
@@ -603,6 +638,13 @@ async def get_crm_agent_metrics(
                     continue
 
                 is_outbound = coll_name == "outbound_calls" or str(doc.get("direction", "")).lower() == "outbound"
+                if is_outbound and coll_name != "outbound_calls" and doc.get("outbound_call_sid"):
+                    link_ts = ts_val
+                    if isinstance(ts, datetime.datetime) and ts.tzinfo is None:
+                        link_ts = ts.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30))).timestamp()
+                    linked_ts = exotel_ts.get(str(doc["outbound_call_sid"]).split("@")[0].strip())
+                    if link_ts and linked_ts is not None and abs(link_ts - linked_ts) > 30 * 60:
+                        is_outbound = False  # wrongly saved as outbound: it was an incoming call
                 if direction and direction.strip().lower() in ("inbound", "outbound"):
                     wants_outbound = direction.strip().lower() == "outbound"
                     if is_outbound != wants_outbound:
