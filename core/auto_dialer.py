@@ -1024,9 +1024,21 @@ async def list_campaigns(enterprise_id: str, agent_id: Optional[str] = None) -> 
             {"$group": {"_id": "$status", "n": {"$sum": 1}}},
         ]):
             counts[row["_id"]] = row["n"]
+        # next call of the campaign: earliest waiting call or scheduled callback
+        nxt = None
+        w = await db["auto_dialer_contacts"].find_one(
+            {"campaign_id": cmp["campaign_id"], "status": {"$in": [RETRY, QUEUED]}, "next_attempt_at": {"$ne": None}},
+            sort=[("next_attempt_at", 1)])
+        if w:
+            nxt = _aware(w.get("next_attempt_at"))
+        cb = await db["auto_dialer_callbacks"].find_one(
+            {"campaign_id": cmp["campaign_id"], "status": CB_SCHEDULED}, sort=[("scheduled_at", 1)])
+        if cb and cb.get("scheduled_at") and (nxt is None or _aware(cb["scheduled_at"]) < nxt):
+            nxt = _aware(cb["scheduled_at"])
         out.append({
             "campaign_id": cmp["campaign_id"],
             "campaign_name": cmp.get("campaign_name"),
+            "next_call_at": _iso(nxt) if nxt else None,
             "retry_interval_minutes": cmp.get("retry_interval_minutes"),
             "max_attempts": clamp_attempts(cmp.get("max_attempts")),
             "calling_window": window_text(window_of(cmp)),
