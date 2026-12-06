@@ -814,3 +814,10 @@ async def auto_dialer_call_now(contact_id: str, enterprise_id: str = Query(...))
 async def auto_dialer_person(phone: str, enterprise_id: str = Query(...)):
     from core import auto_dialer
     return {"success": True, **await auto_dialer.person_history(enterprise_id, phone)}
+
+
+
+@router.get("/recording-status", summary="Is call recording working? (on/off, saved count, latest, recent events)")
+async def call_recording_status():
+    from core.call_recorder import recording_status
+    return {"success": True, **await recording_status()}

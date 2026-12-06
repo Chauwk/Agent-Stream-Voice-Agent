@@ -13,13 +13,18 @@ How it works
   - The reports API (routes/crm_routes.py) looks up recordings for the rows it returns and
     adds short-lived links: recordingUrl (play) and recordingDownloadUrl (save as file).
 
-Switch: Config.CONVERSATION_RECORDING (env CONVERSATION_RECORDING, default true).
+Switch: env CALL_RECORDING (default true). The older CONVERSATION_RECORDING setting (2025, from an
+earlier feature) is NOT used, so an old "false" on a server cannot silently turn recording off.
+Status: recording_status() (GET /api/v1/calls/recording-status) shows whether recording is on, how
+many recordings were saved, the latest one and the last events/errors - checkable without server access.
 Calls longer than MAX_RECORDING_SECONDS keep only their first MAX_RECORDING_SECONDS.
 """
 import asyncio
 import io
 import logging
+import os
 import wave
+from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -34,12 +39,17 @@ COLLECTION = "call_recordings"
 _MAX_BYTES = MAX_RECORDING_SECONDS * SAMPLE_RATE * SAMPLE_WIDTH
 
 
+# Last recording events (started / saved / skipped / failed), newest last - for recording_status()
+_events: deque = deque(maxlen=30)
+
+
+def note(event: str, call_id: Any = "", detail: str = "") -> None:
+    _events.append({"at": datetime.now(timezone.utc).isoformat(), "event": event,
+                    "call_id": call_key(call_id), "detail": str(detail)[:300]})
+
+
 def recording_enabled() -> bool:
-    try:
-        from config import Config
-        return bool(getattr(Config, "CONVERSATION_RECORDING", True))
-    except Exception:
-        return True
+    return os.getenv("CALL_RECORDING", "true").strip().lower() not in ("false", "0", "no", "off")
 
 
 class CallRecorder:
@@ -113,12 +123,18 @@ async def save_recording(call_id: str, recorder: Optional[CallRecorder], outboun
     if recorder is None or not key_id:
         return None
     seconds = recorder.seconds()
+    caller_s = len(recorder.caller) / (SAMPLE_RATE * SAMPLE_WIDTH)
+    bot_s = len(recorder.bot) / (SAMPLE_RATE * SAMPLE_WIDTH)
     if seconds < MIN_RECORDING_SECONDS:
+        logger.warning(f"⚠️ [Recording] not saved for {key_id}: only {seconds:.1f}s of audio "
+                       f"(caller {caller_s:.1f}s, agent {bot_s:.1f}s)")
+        note("skipped", key_id, f"too short: caller {caller_s:.1f}s, agent {bot_s:.1f}s")
         return None
     s3, bucket = _s3()
     db = _db()
     if s3 is None or db is None:
         logger.warning(f"⚠️ [Recording] not saved for {key_id}: storage or database not configured")
+        note("failed", key_id, f"storage configured: {s3 is not None}, database: {db is not None}")
         return None
     try:
         loop = asyncio.get_running_loop()
@@ -142,9 +158,11 @@ async def save_recording(call_id: str, recorder: Optional[CallRecorder], outboun
             upsert=True,
         )
         logger.info(f"🎙️ [Recording] saved {key_id} ({seconds:.0f}s, {len(wav) // 1024} KB) -> {s3_key}")
+        note("saved", key_id, f"{seconds:.0f}s (caller {caller_s:.0f}s, agent {bot_s:.0f}s), {len(wav) // 1024} KB")
         return s3_key
     except Exception as e:
         logger.error(f"❌ [Recording] save failed for {key_id}: {e}")
+        note("failed", key_id, f"{type(e).__name__}: {e}")
         return None
 
 
@@ -208,3 +226,30 @@ async def attach_call_recordings(calls: Iterable[Dict[str, Any]]) -> None:
         key = found.get(str(r["call_sid"]))
         if key:
             r.update(_links(s3, bucket, key, f"call-{r['call_sid']}"))
+
+
+async def recording_status() -> Dict[str, Any]:
+    """Is recording working? (no audio, no links - just facts)"""
+    s3, bucket = _s3()
+    db = _db()
+    out: Dict[str, Any] = {
+        "recording_enabled": recording_enabled(),
+        "CALL_RECORDING": os.getenv("CALL_RECORDING", "(not set: on)"),
+        "old_CONVERSATION_RECORDING_ignored": os.getenv("CONVERSATION_RECORDING", "(not set)"),
+        "storage_configured": bool(s3 is not None and bucket),
+        "database_connected": db is not None,
+        "recordings_saved_total": None,
+        "latest_saved": None,
+        "recent_events_since_restart": list(_events)[-15:],
+    }
+    if db is not None:
+        try:
+            out["recordings_saved_total"] = await db[COLLECTION].count_documents({})
+            latest = await db[COLLECTION].find_one({}, sort=[("created_at", -1)])
+            if latest:
+                out["latest_saved"] = {"call_id": latest.get("call_id"),
+                                       "duration_seconds": latest.get("duration_seconds"),
+                                       "created_at": str(latest.get("created_at"))}
+        except Exception as e:
+            out["database_error"] = str(e)[:200]
+    return out

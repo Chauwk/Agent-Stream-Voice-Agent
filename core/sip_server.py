@@ -223,9 +223,14 @@ class MyCall(CallBase):
                         openai_connected=False
                     )
                     try:
-                        from core.call_recorder import CallRecorder, recording_enabled
+                        from core.call_recorder import CallRecorder, recording_enabled, note
                         if recording_enabled():
                             call_state.recorder = CallRecorder()
+                            logger.info(f"🎙️ [Recording] ON for call {self.sip_call_id}")
+                            note("started", self.sip_call_id)
+                        else:
+                            logger.info(f"🎙️ [Recording] OFF for call {self.sip_call_id} (CALL_RECORDING=false)")
+                            note("off", self.sip_call_id, "CALL_RECORDING=false")
                     except Exception as rec_err:
                         logger.warning(f"⚠️ Call recording not started for {self.sip_call_id}: {rec_err}")
                     self.sip_server.sip_calls[self.sip_call_id] = call_state
