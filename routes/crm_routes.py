@@ -56,7 +56,10 @@ def clean_transcript(transcript):
             continue
         if text.strip() in _SYNTHETIC_PRIMING_MESSAGES:
             continue
-        text = re.sub(r'\n\n\[Relevant Knowledge Base Context:.*?\]', '', text, flags=re.DOTALL)
+        # Knowledge-base snippets were once saved after the customer's words (fixed 3 Dec 2026).
+        # The block is always at the END of the message and its text can itself contain "]"
+        # (e.g. CC = ['a@b.com']), so cut from the marker to the end, not to the first "]".
+        text = re.sub(r'\s*\[Relevant Knowledge Base Context:.*\Z', '', text, flags=re.DOTALL)
         msg["msg"] = text.strip()
         cleaned.append(msg)
     return cleaned
