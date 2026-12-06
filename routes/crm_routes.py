@@ -216,9 +216,17 @@ async def get_crm_agent_leads(
                     if is_outbound != wants_outbound:
                         continue
 
-                phone = doc.get("virtualNumber") or doc.get("phone_number") or doc.get("caller_phone_no") or doc.get("lead_phone_no") or doc.get("to_number") or doc.get("from_number") or ""
+                def _given(v):
+                    # "Not provided" / empty = not captured
+                    s = str(v or "").strip()
+                    return s if s and s.lower() not in ("not provided", "none", "null", "n/a", "-") else ""
+                # Customer's number first: lead_phone_no is the number the customer gave (or the number
+                # an outbound call was made to); caller_phone_no on call logs is the agent's own number.
+                phone = (doc.get("virtualNumber") or doc.get("phone_number") or _given(doc.get("lead_phone_no"))
+                         or doc.get("caller_phone_no") or doc.get("to_number") or doc.get("from_number") or "")
                 name = doc.get("customer_name") or doc.get("name") or doc.get("lead_name") or "Customer"
-                email = doc.get("email") or doc.get("lead_email") or ""
+                # Call logs save the captured email as "email_id"
+                email = doc.get("email") or doc.get("lead_email") or _given(doc.get("email_id")) or ""
                 summary = doc.get("call_summary") or doc.get("summary") or ""
                 meeting_consent = doc.get("caller_meeting_consent") or doc.get("meeting_consent") or False
                 business_interest = doc.get("business_interest") or doc.get("car_model") or ""
