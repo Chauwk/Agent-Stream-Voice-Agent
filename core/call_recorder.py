@@ -39,8 +39,17 @@ COLLECTION = "call_recordings"
 _MAX_BYTES = MAX_RECORDING_SECONDS * SAMPLE_RATE * SAMPLE_WIDTH
 
 
-# Last recording events (started / saved / skipped / failed), newest last - for recording_status()
+# Last recording events (started / ending / saving / saved / skipped / failed), newest last
 _events: deque = deque(maxlen=30)
+# Save tasks in progress: asyncio keeps only a weak reference to a task, so without this a save can
+# be garbage-collected mid-way and silently never finish.
+_save_tasks: set = set()
+
+
+def keep_task(task: "asyncio.Task") -> "asyncio.Task":
+    _save_tasks.add(task)
+    task.add_done_callback(_save_tasks.discard)
+    return task
 
 
 def note(event: str, call_id: Any = "", detail: str = "") -> None:
@@ -130,6 +139,7 @@ async def save_recording(call_id: str, recorder: Optional[CallRecorder], outboun
                        f"(caller {caller_s:.1f}s, agent {bot_s:.1f}s)")
         note("skipped", key_id, f"too short: caller {caller_s:.1f}s, agent {bot_s:.1f}s")
         return None
+    note("saving", key_id, f"{seconds:.0f}s")
     s3, bucket = _s3()
     db = _db()
     if s3 is None or db is None:

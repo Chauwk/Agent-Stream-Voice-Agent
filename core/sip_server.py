@@ -632,11 +632,19 @@ class SIPServer:
 
                 if recorder is not None:
                     try:
-                        from core.call_recorder import save_recording
+                        from core.call_recorder import save_recording, keep_task, note
                         meta = {k: (str(v) if v is not None else None) for k, v in rec_meta.items() if k != "outbound_call_sid"}
-                        asyncio.create_task(save_recording(call_id, recorder, rec_meta.get("outbound_call_sid"), meta))
+                        note("ending", call_id, f"caller {len(recorder.caller) / 32000:.0f}s, agent {len(recorder.bot) / 32000:.0f}s captured")
+                        # keep_task holds a reference until the save finishes (a bare create_task can be
+                        # garbage-collected mid-way, and the save then silently never completes)
+                        keep_task(asyncio.create_task(save_recording(call_id, recorder, rec_meta.get("outbound_call_sid"), meta)))
                     except Exception as rec_err:
                         logger.error(f"❌ Could not start saving the recording of {call_id}: {rec_err}")
+                        try:
+                            from core.call_recorder import note
+                            note("failed", call_id, f"could not start saving: {rec_err}")
+                        except Exception:
+                            pass
             else:
                 logger.info(f"🧹 Cleaned up SIP call reference {call_id} (no active media session)")
         except Exception as e:
