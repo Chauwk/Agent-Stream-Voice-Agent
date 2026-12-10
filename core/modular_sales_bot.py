@@ -1995,6 +1995,30 @@ class ModularSalesBot:
                             current_sentence = ""
                             first_chunk = True
                             session_state["first_sentence_sent"] = False
+                            spoke_this_reply = False  # set once any line of this reply is queued for speech
+
+                            async def _say_hold_line(kind: str) -> None:
+                                """Speak a short 'give me a few seconds' line before a slow send,
+                                so the customer doesn't hear silence. Skipped if the AI already
+                                said something in this reply (e.g. 'Sure, sending it now')."""
+                                nonlocal current_sentence, spoke_this_reply
+                                pending = current_sentence.strip()
+                                current_sentence = ""
+                                if pending:
+                                    await tts_queue.put((context_id, pending))
+                                    spoke_this_reply = True
+                                if spoke_this_reply:
+                                    return
+                                langs = [str(x).lower() for x in (session_state.get("allowed_names") or [])]
+                                hindi = bool(langs) and langs[0].startswith(("hindi", "hi"))
+                                if kind == "whatsapp":
+                                    line = ("कृपया कुछ सेकंड दीजिए, मैं आपको व्हाट्सऐप मैसेज भेज रही हूँ।" if hindi
+                                            else "Give me a few seconds to send the WhatsApp message, please allow me a few seconds.")
+                                else:
+                                    line = ("कृपया कुछ सेकंड दीजिए, मैं आपको ईमेल भेज रही हूँ।" if hindi
+                                            else "Give me a few seconds to send the mail, please allow me a few seconds.")
+                                await tts_queue.put((context_id, line))
+                                spoke_this_reply = True
                             
                             async for chunk in response:
                                 if first_chunk:
@@ -2031,6 +2055,7 @@ class ModularSalesBot:
                                             subject = fc.args.get("subject", "")
                                             body = fc.args.get("body", "")
                                             cc_recipient = fc.args.get("cc_recipient")
+                                            await _say_hold_line("email")
                                             ans = await send_email(recipient_email=recipient_email, subject=subject, body=body, cc_recipient=cc_recipient)
                                             history.append(
                                                 types.Content(
@@ -2058,6 +2083,7 @@ class ModularSalesBot:
                                             # body values Gemini gave. Must match the send_whatsapp() signature
                                             # (recipient_phone, customer_name, body_parameters) — any other
                                             # kwarg raises TypeError and silently kills the turn.
+                                            await _say_hold_line("whatsapp")
                                             ans = await send_whatsapp(
                                                 recipient_phone=recipient_phone,
                                                 customer_name=fc.args.get("customer_name", "") or "",
@@ -2255,6 +2281,7 @@ class ModularSalesBot:
                                                     sentence_to_send = f"I am {agent_name_str}. Currently, I am available to assist you in English. How can I help you today?"
                                                     current_sentence = ""
                                             await tts_queue.put((context_id, sentence_to_send))
+                                            spoke_this_reply = True
                                             
                             if current_sentence.strip():
                                 final_sentence = current_sentence.strip()
