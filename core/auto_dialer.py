@@ -60,7 +60,13 @@ CALLBACK_MAX_DAYS = 14
 
 ANSWERED = {"completed"}
 VOICEMAIL = "voicemail"  # the line was "answered" by voicemail / a network recording -> not answered
-NOT_ANSWERED = {"no-answer", "busy", "failed", "canceled", "cancelled", VOICEMAIL}
+NO_REPLY = "no-reply"  # the line connected but the customer never said anything -> not answered
+NOT_ANSWERED = {"no-answer", "busy", "failed", "canceled", "cancelled", VOICEMAIL, NO_REPLY}
+
+# A connected call is only a real answer when the customer spoke. The saved conversation
+# (written when the AI session ends) is checked; until it exists the call counts as answered.
+REPLY_CHECK_MINUTES = 30  # look for the conversation this long after the call was marked answered
+CALL_LOGS = "Agent_Stream_CallsLogs"
 
 # Voicemail and operator recordings heard at the start of an auto-redial call. The phone network
 # reports these calls as "completed" (connected), so they are recognised from what is said.
@@ -589,6 +595,47 @@ async def mark_voicemail(call_sid: Optional[str]) -> bool:
     return True
 
 
+def _customer_spoke(transcript: Any) -> bool:
+    return any(isinstance(t, dict) and t.get("role") == "user" and str(t.get("msg") or "").strip()
+               for t in (transcript or []))
+
+
+async def check_silent_answers() -> None:
+    """Connected calls where the customer never said a word (phone voicemail without the usual
+    words, a silent pick-up): counted as not answered, so the next call is scheduled.
+    Reads only the saved conversation; the call itself is not touched."""
+    db = _db()
+    if db is None:
+        return
+    since = _now() - timedelta(minutes=REPLY_CHECK_MINUTES)
+    async for contact in db["auto_dialer_contacts"].find(
+            {"status": ANSWERED_S, "updated_at": {"$gte": since}}, {"attempts": 1, "campaign_id": 1, "phone": 1}):
+        latest = (contact.get("attempts") or [{}])[-1]
+        sid = latest.get("call_sid")
+        if not sid or latest.get("outcome") not in ANSWERED or latest.get("reply_checked"):
+            continue
+        log = await db[CALL_LOGS].find_one({"outbound_call_sid": sid}, {"transcript": 1})
+        if not log:
+            continue  # conversation not saved yet: check again next minute
+        spoke = _customer_spoke(log.get("transcript"))
+        await db["auto_dialer_contacts"].update_one(
+            {"_id": contact["_id"], "attempts.call_sid": sid},
+            {"$set": {"attempts.$.reply_checked": True, "attempts.$.customer_spoke": spoke}})
+        if spoke:
+            continue
+        # same correction as a late voicemail result: undo "answered" and let _decide retry / give up
+        res = await db["auto_dialer_contacts"].update_one(
+            {"_id": contact["_id"], "status": ANSWERED_S, "attempts.call_sid": sid},
+            {"$set": {"attempts.$.outcome": NO_REPLY, "status": CALLING, "updated_at": _now()}})
+        if not res.modified_count:
+            continue
+        await db["auto_dialer_callbacks"].update_one(
+            {"call_sid": sid, "status": CB_DONE}, {"$set": {"status": CB_MISSED, "outcome": NO_REPLY}})
+        logger.info(f"📞 [AutoDialer] no reply from the customer on {sid} "
+                    f"({contact.get('campaign_id')}/{contact.get('phone')}): counted as not answered")
+        await _decide(contact["_id"], NO_REPLY)
+
+
 async def _catch_up(call_sid: Optional[str]) -> None:
     """If the call's result arrived before the call was saved here, apply it now."""
     db = _db()
@@ -837,6 +884,10 @@ async def tick() -> None:
     if db is None:
         return
     await _recheck_stuck_calls()
+    try:
+        await check_silent_answers()
+    except Exception as e:
+        logger.error(f"❌ [AutoDialer] check_silent_answers: {e}")
     now = _now()
     if not in_window(now, (EARLIEST_MINUTE, LATEST_MINUTE)):
         return  # outside 10 AM - 9 PM nobody is ever called
