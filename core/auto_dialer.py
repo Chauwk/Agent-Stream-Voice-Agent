@@ -47,8 +47,9 @@ logger = logging.getLogger(__name__)
 # ---- rules ------------------------------------------------------------------
 IST = timezone(timedelta(hours=5, minutes=30))  # India has no daylight saving
 # Calling hours are chosen per campaign, always inside these hard limits (minutes from midnight).
-EARLIEST_MINUTE = 10 * 60  # never before 10:00 AM
-LATEST_MINUTE = 21 * 60  # never after 9:00 PM
+# TEMP (testing): calls allowed at any time of day. Normal limits: 10 * 60 (10:00 AM) and 21 * 60 (9:00 PM).
+EARLIEST_MINUTE = 0  # 12:00 AM
+LATEST_MINUTE = 23 * 60 + 59  # 11:59 PM
 MIN_WINDOW_MINUTES = 30
 DEFAULT_WINDOW = (10 * 60, 19 * 60)  # 10 AM - 7 PM
 MAX_ATTEMPTS = 4  # default
@@ -235,7 +236,7 @@ def make_settings(retry_interval_minutes: Any = None, max_attempts: Any = None,
     if start is None or end is None:
         raise ValueError("Calling hours must be times like 09:30.")
     if start < EARLIEST_MINUTE or end > LATEST_MINUTE:
-        raise ValueError("Calling hours must be between 10:00 AM and 9:00 PM.")
+        raise ValueError(f"Calling hours must be between {fmt_minute(EARLIEST_MINUTE)} and {fmt_minute(LATEST_MINUTE)}.")
     if end - start < MIN_WINDOW_MINUTES:
         raise ValueError("The calling end time must be at least 30 minutes after the start time.")
     return {"retry_interval_minutes": iv, "max_attempts": att, "window": (start, end)}
