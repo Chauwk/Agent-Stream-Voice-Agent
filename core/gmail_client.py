@@ -66,6 +66,7 @@ class GmailOAuthClient:
         subject: str,
         body: str,
         cc_list: Optional[list] = None,
+        html_body: Optional[str] = None,
     ) -> bool:
         """Send an email as the enterprise admin's connected Gmail account."""
         if not cls.is_configured():
@@ -87,6 +88,7 @@ class GmailOAuthClient:
             subject,
             body,
             cc_list or [],
+            html_body,
         )
 
     @classmethod
@@ -99,6 +101,7 @@ class GmailOAuthClient:
         subject: str,
         body: str,
         cc_list: list,
+        html_body: Optional[str] = None,
     ) -> bool:
         try:
             creds = Credentials(
@@ -120,6 +123,8 @@ class GmailOAuthClient:
             if cc_list:
                 msg["Cc"] = ", ".join(cc_list)
             msg.attach(MIMEText(body, "plain", "utf-8"))
+            if html_body:  # optional designed version; mail apps show it instead of the plain text
+                msg.attach(MIMEText(html_body, "html", "utf-8"))
 
             raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("utf-8")
             service.users().messages().send(userId="me", body={"raw": raw}).execute()

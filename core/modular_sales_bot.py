@@ -865,6 +865,14 @@ class ModularSalesBot:
 
                 from core.email_client import SMTPClient
 
+                # Designed (HTML) version of the same text; the plain text is still sent too.
+                html_body = None
+                try:
+                    from core.email_html import render_email_html
+                    html_body = render_email_html(body, subject)
+                except Exception as html_err:
+                    logger.warning(f"⚠️ Email design skipped, sending plain text only: {html_err}")
+
                 agent_id_for_email = agent_config.get("agentId") if agent_config else None
                 enterprise_id_for_email = agent_config.get("enterpriseId") or agent_config.get("enterprise") if agent_config else None
 
@@ -893,6 +901,7 @@ class ModularSalesBot:
                                         subject=subject,
                                         body=body,
                                         cc_list=[cc_recipient] if cc_recipient else [],
+                                        html_body=html_body,
                                     )
                                     if success:
                                         return f"Email successfully sent to {recipient_email}"
@@ -931,7 +940,8 @@ class ModularSalesBot:
                     body=body,
                     cc_recipient=cc_recipient,
                     cc_list=agent_cc_list,
-                    override=override
+                    override=override,
+                    html_body=html_body,
                 )
                 if success:
                     return f"Email successfully sent to {recipient_email}"

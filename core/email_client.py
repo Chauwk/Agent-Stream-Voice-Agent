@@ -32,7 +32,8 @@ class SMTPClient:
         body: str,
         cc_recipient: Optional[str] = None,
         cc_list: Optional[list] = None,
-        override: Optional[dict] = None
+        override: Optional[dict] = None,
+        html_body: Optional[str] = None,
     ) -> bool:
         """
         Send an email asynchronously in a background thread.
@@ -80,6 +81,7 @@ class SMTPClient:
             password,
             (override or {}).get("from_name"),
             (override or {}).get("from_email"),
+            html_body,
         )
 
     @classmethod
@@ -95,6 +97,7 @@ class SMTPClient:
         password: str,
         from_name: Optional[str] = None,
         from_email: Optional[str] = None,
+        html_body: Optional[str] = None,
     ) -> bool:
         """Synchronous SMTP email transmission helper"""
         try:
@@ -118,6 +121,8 @@ class SMTPClient:
             # Record the MIME types of both parts - text/plain and text/html
             text_part = MIMEText(body, 'plain', 'utf-8')
             msg.attach(text_part)
+            if html_body:  # optional designed version; mail apps show it instead of the plain text
+                msg.attach(MIMEText(html_body, 'html', 'utf-8'))
 
             logger.info(f"📧 Connecting to SMTP host {host}:{port}...")
 
