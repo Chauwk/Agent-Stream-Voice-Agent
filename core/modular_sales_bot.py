@@ -813,10 +813,35 @@ class ModularSalesBot:
             async def send_email(recipient_email: str, subject: str, body: str, cc_recipient: str | None = None) -> str:
                 """Send an email to a customer or internally to Chauwk teams.
 
+                Every email must be a complete, professional business email in PLAIN TEXT
+                (no markdown, no **bold**, no HTML). Friendly but formal tone.
+
+                Subject: a meaningful, specific subject about what the customer asked for,
+                e.g. "Information on <topic> you requested". Not just "Information" or "Hello".
+
+                Body, in this order, with a blank line between paragraphs:
+                1. Greeting: "Dear <customer name>," using the name from the conversation.
+                   If the name is not known, use "Dear Customer," - never invent a name.
+                2. Introduction: one or two sentences thanking them for the conversation and
+                   briefly introducing the company and its services (only what you know from
+                   your instructions or the knowledge base).
+                3. Main response: clearly answer the customer's actual question or requirement
+                   from the conversation, with the relevant, accurate details from the knowledge
+                   base. If needed, call query_knowledge_base first to get the details. Use short
+                   paragraphs; simple "- " lines are fine for a list of features or services.
+                   Never invent facts, prices, names or promises that are not in the conversation
+                   or the knowledge base.
+                4. Next step: offer further help (for example, reply to this email or call back).
+                5. Closing on separate lines: "Thank you," then "Best regards," then your agent
+                   name and the company name - only the names you actually know.
+
+                Keep it concise but informative: cover what the customer needs, without filler
+                or a forced word count. The spoken-reply word limit does NOT apply to the email.
+
                 Args:
-                    recipient_email: The target email address to send the email to.
-                    subject: The subject line of the email.
-                    body: The body content of the email.
+                    recipient_email: The customer's confirmed email address to send the email to.
+                    subject: A meaningful, professional subject line (see above).
+                    body: The full professional email text in plain text, following the structure above.
                     cc_recipient: Optional CC email address (e.g. for partnerships/proposals).
                 """
                 from core.email_client import SMTPClient
@@ -1298,7 +1323,8 @@ class ModularSalesBot:
                 f"{base_prompt}"
                 "Tone: Clear, concise, professional, friendly, patient, helpful, and empathetic. Avoid technical jargon.\n\n"
                 "### Guardrails & Strict Rules\n"
-                "- Keep responses concise: under 25 words per sentence, and max 60 words total. No markdown/lists.\n"
+                "- Keep responses concise: under 25 words per sentence, and max 60 words total. No markdown/lists. "
+                "(This limit is for what you SAY on the call only. It does NOT apply to the email body you write with the send_email tool; follow that tool's email instructions.)\n"
                 "- STRICT RULE: You must ONLY answer questions using the knowledge base context provided. If the user asks a question NOT covered in the context, you MUST say: 'I'm sorry, but I don't have that information.' Do NOT invent facts or use outside knowledge.\n"
                 "- If the customer asks questions about products, pricing, features, services, or policies not in your context, call the query_knowledge_base tool to search. Do not guess.\n"
                 "- Never make promises or guarantees that cannot be fulfilled. Do not provide financial or legal advice.\n"
