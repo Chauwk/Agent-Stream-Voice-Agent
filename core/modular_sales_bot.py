@@ -813,6 +813,13 @@ class ModularSalesBot:
             async def send_email(recipient_email: str, subject: str, body: str, cc_recipient: str | None = None) -> str:
                 """Send an email to a customer or internally to Chauwk teams.
 
+                RECIPIENT RULE (most important): only call this tool AFTER the customer has
+                said their own email address on this call AND confirmed it (for example you
+                repeated it back and they said yes). Use exactly that confirmed address.
+                If you do not have it yet, do NOT call this tool: first ask the customer for
+                their email address and confirm it. Never guess, shorten, change or make up an
+                address, and never use a placeholder such as customer@example.com.
+
                 Every email must be a complete, professional business email in PLAIN TEXT
                 (no markdown, no **bold**, no HTML). Friendly but formal tone.
 
@@ -844,6 +851,14 @@ class ModularSalesBot:
                     body: The full professional email text in plain text, following the structure above.
                     cc_recipient: Optional CC email address (e.g. for partnerships/proposals).
                 """
+                # Safety check: never send to a made-up placeholder address (e.g. customer@example.com).
+                _rcpt = str(recipient_email or "").strip().lower()
+                _domain = _rcpt.rsplit("@", 1)[-1] if "@" in _rcpt else ""
+                if not _domain or _domain in {"example.com", "example.org", "example.net", "example.in", "domain.com", "email.com", "test.com"}:
+                    logger.warning(f"⚠️ send_email blocked: placeholder or invalid recipient '{recipient_email}'")
+                    return ("Email NOT sent: no real email address yet. Ask the customer for their email "
+                            "address, repeat it back to confirm, then call send_email with that confirmed address.")
+
                 from core.email_client import SMTPClient
 
                 agent_id_for_email = agent_config.get("agentId") if agent_config else None
@@ -1325,6 +1340,7 @@ class ModularSalesBot:
                 "### Guardrails & Strict Rules\n"
                 "- Keep responses concise: under 25 words per sentence, and max 60 words total. No markdown/lists. "
                 "(This limit is for what you SAY on the call only. It does NOT apply to the email body you write with the send_email tool; follow that tool's email instructions.)\n"
+                "- Email address: before calling send_email, the customer must have said their own email address on this call and confirmed it when you repeated it back. If not, ask for it first. Never guess or make up an address (no placeholders like example.com).\n"
                 "- STRICT RULE: You must ONLY answer questions using the knowledge base context provided. If the user asks a question NOT covered in the context, you MUST say: 'I'm sorry, but I don't have that information.' Do NOT invent facts or use outside knowledge.\n"
                 "- If the customer asks questions about products, pricing, features, services, or policies not in your context, call the query_knowledge_base tool to search. Do not guess.\n"
                 "- Never make promises or guarantees that cannot be fulfilled. Do not provide financial or legal advice.\n"
