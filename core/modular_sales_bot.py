@@ -839,8 +839,12 @@ class ModularSalesBot:
                    Never invent facts, prices, names or promises that are not in the conversation
                    or the knowledge base.
                 4. Next step: offer further help (for example, reply to this email or call back).
-                5. Closing on separate lines: "Thank you," then "Best regards," then your agent
-                   name and the company name - only the names you actually know.
+                5. Closing: end the email with exactly these three lines and nothing after them:
+                   "Thank you,"
+                   "Best regards,"
+                   the company name you work for, spelled in full exactly as in your instructions
+                   (for example "Chauwk"). Do not add any person's name - not yours and never the
+                   customer's.
 
                 Keep it concise but informative: cover what the customer needs, without filler
                 or a forced word count. The spoken-reply word limit does NOT apply to the email.
