@@ -853,7 +853,7 @@ class ModularSalesBot:
                     recipient_email: The customer's confirmed email address to send the email to.
                     subject: A meaningful, professional subject line (see above).
                     body: The full professional email text in plain text, following the structure above.
-                    cc_recipient: Optional CC email address (e.g. for partnerships/proposals).
+                    cc_recipient: Leave this empty. The email goes only to the customer's own address.
                 """
                 # Safety check: never send to a made-up placeholder address (e.g. customer@example.com).
                 _rcpt = str(recipient_email or "").strip().lower()
@@ -864,6 +864,12 @@ class ModularSalesBot:
                             "address, repeat it back to confirm, then call send_email with that confirmed address.")
 
                 from core.email_client import SMTPClient
+
+                # Customer emails go only to the customer: the AI may not add its own CC.
+                # (CC addresses an admin saved in the agent's email settings still apply below.)
+                if cc_recipient:
+                    logger.info(f"ℹ️ send_email: ignoring AI-chosen CC '{cc_recipient}'")
+                    cc_recipient = None
 
                 # Designed (HTML) version of the same text; the plain text is still sent too.
                 html_body = None
